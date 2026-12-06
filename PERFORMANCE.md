@@ -1,0 +1,66 @@
+# Performance and Reliability
+
+## Philosophy
+
+BlackBox must be quiet when idle and predictable under load. Claims must come from repeatable measurements on documented hardware/workloads. Do not set arbitrary RAM, CPU, or binary-size promises before a working vertical slice exists.
+
+## Measurements
+
+Record:
+- release binary size;
+- startup/shutdown time;
+- idle CPU and wakeup frequency;
+- RSS/PSS idle and during recording;
+- thread count;
+- hot-path allocations where measurable;
+- database write throughput/transaction latency;
+- representative time-range query latency;
+- memory behavior during process churn and queue saturation;
+- storage growth per hour for a documented configuration.
+
+Measure both the recorder alone and its incremental cost on a normal desktop session.
+
+## Initial sampling hypotheses
+
+| Source | Candidate interval | Notes |
+|---|---:|---|
+| CPU counters | 1 s | Derive utilization from counter deltas |
+| Memory | 2 s | Aggregate snapshot |
+| Process data | 2 s | Measure process churn/read cost |
+| Disk counters | 1 s | Aggregate kernel counters |
+| Network counters | 2 s | Per-interface counters |
+| Thermal | 5 s | Optional; sensor count varies |
+| Battery | 10 s | Optional; desktops may lack it |
+| Hyprland IPC | Event-driven | No periodic subprocess polling |
+
+Intervals are configurable candidates, not guarantees. Tune from measurements.
+
+## Reliability requirements
+
+- Fixed-capacity memory queues.
+- Explicit, testable overflow/drop policy.
+- Visible dropped-sample/event counts.
+- No catch-up storms after missed deadlines.
+- Correct handling of counter resets and PID reuse.
+- Optional collector failure does not stop unrelated collectors.
+- Interrupted writes leave a database that can be reopened and checked.
+- Bounded shutdown flush.
+- Retention never unexpectedly deletes the active session.
+
+## Storage benchmarks
+
+Test batched metric inserts, process-churn event inserts, mixed workloads, time-range reads, retention deletion, and reopen after forced termination.
+
+SQLite is the baseline. A custom append-only format is worth pursuing only if it materially improves the actual workload while meeting equivalent integrity, recovery, query, and maintenance requirements.
+
+## Acceptance process
+
+For each milestone, record hardware/OS/kernel/compiler/build flags/workload, capture a baseline, change one major variable at a time, repeat measurements, and document results and limitations. Reject optimizations that materially harm correctness or maintainability without justified benefit.
+
+## Qualitative targets
+
+No unbounded memory growth, idle busy loops, unnecessary recurring subprocesses, mandatory thread pool/async runtime, or network activity. Optional sensors must not block core recording. Quantify resource budgets after the first prototype.
+
+## Optimization order
+
+Correctness and data integrity first, stable resource bounds second, measured performance third. Do not sacrifice recovery or visibility of data loss for a small benchmark win.
