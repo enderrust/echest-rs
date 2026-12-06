@@ -54,6 +54,7 @@ BlackBox is an observability and diagnostic tool, not a replacement for a live s
 - [Security and privacy](SECURITY.md)
 - [Performance criteria](PERFORMANCE.md)
 - [Roadmap](ROADMAP.md)
+- [Phase 0 technical findings](PHASE_0_FINDINGS.md)
 
 ## Development status
 
