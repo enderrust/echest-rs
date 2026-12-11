@@ -1,0 +1,13 @@
+[package]
+name = "blackbox"
+version = "0.1.0"
+edition = "2021"
+description = "Local-first Linux incident recorder (prototype)"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+libc = "0.2"
+
+[profile.release]
+lto = true

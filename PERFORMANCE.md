@@ -64,3 +64,16 @@ No unbounded memory growth, idle busy loops, unnecessary recurring subprocesses,
 ## Optimization order
 
 Correctness and data integrity first, stable resource bounds second, measured performance third. Do not sacrifice recovery or visibility of data loss for a small benchmark win.
+
+## Measured baseline — 2026-12-11 (CachyOS, kernel 7.3.7, x86_64)
+
+First prototype numbers (see PHASE_0_FINDINGS.md §8 for method):
+
+- Release binary: 2.8 MB. Peak RSS while recording: 4.8 MB.
+- 10 s recording: 4,055 rows inserted, 0 dropped events, DB ~700 KB incl. WAL.
+- Dominant cost: process enumeration every 2 s. At ~330 visible processes this
+  produces ~1.2M metric rows/hour. Retention (`prune --keep-sessions`) bounds total
+  growth; a rotating-subset/adaptive cadence is the queued optimisation if
+  per-hour growth must come down. No other collector is measurably hot.
+- Budgets deliberately still not promised beyond these measurements. Re-measure
+  after any cadence change, per the acceptance process above.
