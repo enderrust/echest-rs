@@ -4,9 +4,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      # fetch-depth: 0 avoids actions/checkout's fetch-by-SHA path, which
-      # failed on every run for this repo ("couldn't find remote ref <sha>").
-      - uses: actions/checkout@v4
+      # This repo uses SHA-256 object format: checkout v6 handles init for
+      # it (v4 fails with algorithm-mismatch / fetch-by-SHA errors).
+      # fetch-depth: 0 additionally avoids the fetch-by-SHA path entirely.
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
