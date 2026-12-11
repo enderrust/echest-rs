@@ -87,6 +87,33 @@ fn second_recorder_rejected() {
 }
 
 #[test]
+fn timeline_filters_and_snapshot() {
+    let db = tmp("filters");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "4"]).output().expect("run");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // metric filter: only that metric, no events
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--metric", "mem.available_bytes"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert!(s.contains("\"metric\":\"mem.available_bytes\""), "{s}");
+    assert!(!s.contains("cpu.user_ticks"), "{s}");
+    assert!(!s.contains("\"type\":\"event\""), "{s}");
+    // window filter: nothing at/after 1000s, everything before 0.5s excluded from --since 0.5
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--since", "1000"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&t.stdout).trim(), "[]");
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--since", "0.5", "--until", "1.5", "--metric", "cpu.user_ticks"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert!(s.contains("\"elapsed_ns\":"), "{s}");
+    // kind filter + snapshot: exactly one process_snapshot, no t=0 start flood
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500000", "--kind", "process_snapshot"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert_eq!(s.matches("process_snapshot").count(), 1, "{s}");
+    assert!(s.contains("processes="), "{s}");
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500000"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    let starts = s.matches("\"kind\":\"process_start\"").count();
+    assert!(starts < 50, "snapshot flood back? process_start count={starts}");
+}
+#[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
     let mut child = Command::new(bin())
