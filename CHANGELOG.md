@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Edge-case hardening: storage failures back off exponentially (1s→60s) with
+  dropped rows counted instead of error spam every tick; SIGHUP shuts down
+  gracefully (terminal close flushes); `prune` VACUUMs so deleted sessions
+  return disk space; `report` streams aggregation instead of collecting
+  whole-session rows into memory. New `watch` command: lightweight live
+  summary (no new crates, no raw terminal mode — full TUI still deferred).
 - Query commands (`status`/`timeline`/`report`) now open the DB read-only:
   no DDL, no file creation (missing DB is an error), safe to run against a
   live recording. Process metric labels now carry `comm=` so report's

@@ -91,6 +91,23 @@ fn storage_failures_surface() {
     assert!(!stderr2.contains("panic"), "no panic allowed: {stderr2}");
 }
 
+/// Disk-full mid-recording (file-size rlimit): writes fail as errors but
+/// must back off instead of spamming every tick, count the dropped rows,
+/// and still shut down cleanly.
+#[test]
+fn disk_full_backs_off() {
+    let (db, _dir) = tmpdb("diskfull");
+    let out = Command::new("bash")
+        .args(["-c", &format!("ulimit -f 64; exec {} record --db {db} --seconds 8", bin())])
+        .output().expect("run under ulimit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let errors = stderr.matches("storage error").count();
+    assert!((1..=6).contains(&errors), "expected throttled storage errors, got {errors}: {stderr}");
+    assert!(!stderr.contains("panic"), "{stderr}");
+    assert!(stdout.contains("storage_dropped=") && !stdout.contains("storage_dropped=0"), "{stdout}");
+}
+
 /// Compositor restart: server drops the connection, recorder must reconnect
 /// (bounded backoff) and keep recording events from the new connection.
 #[test]

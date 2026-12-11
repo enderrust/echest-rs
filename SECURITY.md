@@ -46,6 +46,13 @@ Malformed kernel/socket input must not cause normal-operation panics. Validate l
 
 BlackBox is not a security boundary or tamper-proof audit system. A process with the same user privileges may read or alter its files. A compromised kernel can falsify observations. Capture cannot be guaranteed during a complete system lockup, power loss, or storage failure. Reports must state gaps and limitations.
 
+Known operational limits:
+
+- **hidepid / multi-user:** under `hidepid=2`, `/proc` exposes only your own processes; other users' processes are invisible or read as zeroes. Labels carry no uid.
+- **OOM:** the recorder is an ordinary unprivileged process and can itself be OOM-killed during a genuine memory-exhaustion incident (unprivileged processes cannot lower their `oom_score_adj`). The gap is visible afterwards as an interrupted session.
+- **Desktop scope:** Hyprland events only. Other compositors (GNOME/KDE/Sway) yield metrics without desktop events.
+- **Disk full:** writes back off exponentially (1s→60s) and dropped rows are counted (`storage_dropped`), but nothing is persisted while full. Retention pruning runs at recorder startup, not continuously.
+
 ## Release review
 
 Review collected fields/defaults, file permissions, dependency changes, SQL parameterization, log output, retention/deletion behavior, and disk-full/read-only-storage handling.
