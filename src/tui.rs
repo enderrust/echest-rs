@@ -423,6 +423,7 @@ const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("bookmark-prev", "Previous bookmark"),
     ("jump-peak", "Jump to peak value"),
     ("jump-trough", "Jump to trough value"),
+    ("globe", "Toggle globe view"),
 ];
 fn fuzzy_score(query: &str, candidate: &str) -> Option<u32> {
     if query.is_empty() { return Some(50); }
@@ -504,6 +505,13 @@ struct App {
     last_click: Option<(Instant, u16, u16)>,
     theme_idx: usize,
     split_pct: usize,
+    globe_open: bool,
+    globe_yaw: f64,
+    globe_pitch: f64,
+    globe_zoom: f64,
+    globe_auto: bool,
+    globe_markers: Vec<(usize, usize, String)>,
+    last_mouse: Option<(u16, u16)>,
     palette_query: String,
     palette_index: usize,
     mouse_down: bool,
@@ -511,7 +519,7 @@ struct App {
 }
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new() };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), last_mouse: None };
         a.rebuild_view();
         a
     }
@@ -604,6 +612,7 @@ impl App {
             "bookmark-prev" => self.jump_bookmark(false),
             "jump-peak" => self.jump_extreme(true),
             "jump-trough" => self.jump_extreme(false),
+            "globe" => { self.globe_open = !self.globe_open; }
             _ => {}
         }
         false
@@ -617,6 +626,27 @@ impl App {
             if n > 0 {
                 self.palette_index = if code & 1 == 1 { (self.palette_index + 1).min(n - 1) } else { self.palette_index.saturating_sub(1) };
             }
+            return;
+        }
+        if self.globe_open {
+            if code & 64 != 0 {
+                self.globe_zoom = if code & 1 == 1 { (self.globe_zoom / 1.15).clamp(0.5, 2.2) } else { (self.globe_zoom * 1.15).clamp(0.5, 2.2) };
+                return;
+            }
+            if code & 32 != 0 && code & 3 == 0 && self.mouse_down {
+                if let Some((lx, ly)) = self.last_mouse {
+                    self.globe_yaw += (x as i32 - lx as i32) as f64 * 0.02;
+                    self.globe_pitch = (self.globe_pitch + (y as i32 - ly as i32) as f64 * 0.02).clamp(-1.2, 1.2);
+                }
+            } else if code & 3 == 0 && code & 32 == 0 {
+                self.mouse_down = true;
+                // Click: inspect nearest marker within 2 cells.
+                let best = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs());
+                if let Some((mx, my, label)) = best {
+                    if (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs() <= 4 { self.status = label.clone(); }
+                }
+            }
+            self.last_mouse = Some((x as u16, y as u16));
             return;
         }
         //Scrollbar drag / row drag: motion with left button held (code bit5 + button 0).
@@ -715,6 +745,23 @@ impl App {
                 _ => {}
             },
             Mode::Normal => {
+                if self.globe_open {
+                    match k {
+                        Key::Esc | Key::Enter | Key::Char('q') | Key::Char('z') => { self.globe_open = false; }
+                        Key::CtrlC => return true,
+                        Key::Char(' ') => { self.globe_auto = !self.globe_auto; self.status = format!("globe rotation {}", if self.globe_auto { "on" } else { "paused" }); }
+                        Key::Char('+') | Key::Char('=') => { self.globe_zoom = (self.globe_zoom * 1.15).clamp(0.5, 2.2); }
+                        Key::Char('-') => { self.globe_zoom = (self.globe_zoom / 1.15).clamp(0.5, 2.2); }
+                        Key::Down | Key::Char('j') | Key::Char('s') => { self.globe_pitch = (self.globe_pitch - 0.08).clamp(-1.2, 1.2); }
+                        Key::Up | Key::Char('k') | Key::Char('w') => { self.globe_pitch = (self.globe_pitch + 0.08).clamp(-1.2, 1.2); }
+                        Key::Char('d') | Key::Char('l') => { self.globe_yaw += 0.15; }
+                        Key::Char('a') | Key::Char('h') => { self.globe_yaw -= 0.15; }
+                        Key::PageDown => { self.globe_yaw += 0.5; }
+                        Key::PageUp => { self.globe_yaw -= 0.5; }
+                        _ => {}
+                    }
+                    return false;
+                }
                 if self.detail_full {
                     match k {
                         Key::Esc | Key::Enter | Key::Char('q') => { self.detail_full = false; }
@@ -740,6 +787,7 @@ impl App {
                     Key::Char('e') => { self.type_mode = if self.type_mode == TypeMode::Events { TypeMode::All } else { TypeMode::Events }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
                     Key::CtrlP => { self.mode = Mode::Palette; self.palette_query.clear(); self.palette_index = 0; }
                     Key::Char('t') => { self.theme_idx = (self.theme_idx + 1) % THEMES.len(); self.status = format!("theme: {}", self.theme().name); }
+                    Key::Char('z') => { self.globe_open = true; self.globe_markers.clear(); }
                     Key::Char('[') => { self.split_pct = self.split_pct.saturating_sub(5).max(40); }
                     Key::Char(']') => { self.split_pct = (self.split_pct + 5).min(75); }
                     Key::Char('o') => self.cycle_sort(),
@@ -791,6 +839,7 @@ const HELP_LINES: &[&str] = &[
     "  Tab / h / l / a / d    focus timeline <-> detail panes",
     "  Enter                  fullscreen detail (Esc/Enter/q closes)",
     "  Ctrl+P                 command palette    t   cycle color theme",
+    "  z                      globe view (drag/wheel/arrows rotate, space pauses)",
     "  [ / ]                  resize timeline split",
     "  b / n / N              bookmark row / next / previous bookmark ◆",
     "  v / V                  jump to peak / trough value in view",
@@ -930,6 +979,120 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     }
     out
 }
+fn globe_points() -> &'static Vec<(f64, f64)> {
+    static PTS: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    PTS.get_or_init(|| {
+        let mut v = Vec::new();
+        let mut lat = -80.0f64;
+        while lat <= 80.0 {
+            let mut lon = 0.0f64;
+            while lon < 360.0 {
+                v.push((lat.to_radians(), lon.to_radians()));
+                lon += 8.0;
+            }
+            lat += 8.0;
+        }
+        v
+    })
+}
+fn project(lat: f64, lon: f64, yaw: f64, pitch: f64) -> (f64, f64, f64) {
+    let lam = lon + yaw;
+    let x = lat.cos() * lam.sin();
+    let y0 = lat.sin();
+    let z0 = lat.cos() * lam.cos();
+    let y = y0 * pitch.cos() - z0 * pitch.sin();
+    let z = y0 * pitch.sin() + z0 * pitch.cos();
+    (x, y, z)
+}
+fn marker_latlon(row: &TimelineRow, duration_s: f64, idx: usize) -> (f64, f64) {
+    // Degrees: lon sweeps the session timeline; lat bands by metric family (+ deterministic scatter).
+    let lon = if duration_s > 0.0 { ((row.elapsed as f64 / 1e9) / duration_s * 360.0) % 360.0 } else { (idx as f64 * 10.0) % 360.0 };
+    let base = if !row.is_metric {
+        55.0
+    } else if row.name.starts_with("cpu.") {
+        35.0
+    } else if row.name.starts_with("mem.") {
+        15.0
+    } else if row.name.starts_with("disk.") {
+        -10.0
+    } else if row.name.starts_with("process.") {
+        -30.0
+    } else if row.name.starts_with("net.") {
+        -50.0
+    } else {
+        0.0
+    };
+    let scatter = ((idx * 37) % 21) as f64 - 10.0;
+    (base + scatter, lon)
+}
+fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
+    let theme = *app.theme();
+    if app.globe_auto { app.globe_yaw += 0.05; }
+    let pitch = app.globe_pitch + (app.frame_count as f64 * 0.02).sin() * 0.25;
+    let legend_h = 4usize;
+    let canvas_h = h.saturating_sub(legend_h).max(1);
+    let canvas_w = w;
+    let rv = ((canvas_h.min(canvas_w / 2)) as f64 / 2.0 * app.globe_zoom).max(1.0);
+    let rh = rv * 2.0;
+    let cx = (canvas_w as f64) / 2.0;
+    let cy = (canvas_h as f64) / 2.0;
+    // Cell grid: (char, color-code-or-empty)
+    let mut grid: Vec<Vec<(char, String)>> = vec![vec![(' ', String::new()); canvas_w]; canvas_h];
+    let shades: Vec<String> = (0..10).map(|i| rgb_fg(lerp(theme.accent2, theme.accent, i as f64 / 9.0))).collect();
+    for &(lat, lon) in globe_points().iter() {
+        let (x, y, z) = project(lat, lon, app.globe_yaw, pitch);
+        if z <= 0.05 { continue; }
+        let sx = (cx + x * rh).round() as i32;
+        let sy = (cy - y * rv).round() as i32;
+        if sx < 0 || sy < 0 || sx as usize >= canvas_w || sy as usize >= canvas_h { continue; }
+        let ch = if z > 0.85 { '#' } else if z > 0.6 { '+' } else if z > 0.35 { '.' } else { '·' };
+        let shade = &shades[((z.clamp(0.0, 1.0)) * 9.0) as usize];
+        grid[sy as usize][sx as usize] = (ch, shade.clone());
+    }
+    // Metric markers on the surface, sampled evenly across the session.
+    app.globe_markers.clear();
+    let dur = app.loaded.summary.duration_s;
+    let stride = (app.loaded.rows.len() / 240).max(1);
+    for (idx, row) in app.loaded.rows.iter().enumerate() {
+        if idx % stride != 0 { continue; }
+        let (latd, lond) = marker_latlon(row, dur, idx);
+        let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
+        if z <= 0.1 { continue; }
+        let sx = (cx + x * rh).round() as i32;
+        let sy = (cy - y * rv).round() as i32;
+        if sx < 0 || sy < 0 || sx as usize >= canvas_w || sy as usize >= canvas_h { continue; }
+        let icon = family_icon(row).chars().next().unwrap_or('●');
+        grid[sy as usize][sx as usize] = (icon, family_color(row, &theme));
+        let label = if row.is_metric {
+            format!("{}={} @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), row.elapsed as f64 / 1e9)
+        } else {
+            format!("EVENT {} {} @+{:.1}s", row.name, row.payload, row.elapsed as f64 / 1e9)
+        };
+        // +1/+2: box border offset (globe box sits at x=0,y=1; content starts x=1,y=2).
+        app.globe_markers.push((sx as usize + 1, sy as usize + 2, label));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for row in &grid {
+        let mut line = String::new();
+        let mut cur = String::new();
+        for (ch, color) in row {
+            if *color != cur {
+                if !cur.is_empty() { line.push_str("\x1b[0m"); }
+                line.push_str(color);
+                cur = color.clone();
+            }
+            line.push(*ch);
+        }
+        if !cur.is_empty() { line.push_str("\x1b[0m"); }
+        lines.push(line);
+    }
+    let yaw_deg = ((app.globe_yaw.to_degrees() % 360.0) + 360.0) % 360.0;
+    lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
+    lines.push(trunc(&format!("selected: {}", if app.status.is_empty() { "(click a marker)".to_string() } else { app.status.clone() }), w));
+    lines.push(trunc("drag or hjkl/arrows rotate · wheel zoom · click marker · Esc back", w));
+    while lines.len() < h { lines.push(" ".repeat(w)); }
+    lines
+}
 fn render(app: &mut App, width: usize, height: usize) -> String {
     app.frame_count += 1;
     let theme = *app.theme();
@@ -957,6 +1120,10 @@ fn render(app: &mut App, width: usize, height: usize) -> String {
         let content: Vec<String> = HELP_LINES.iter().map(|l| trunc(l, width.saturating_sub(2))).collect();
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
         lines.extend(box_frame("Help", &content, width, body_h, false, &theme));
+    } else if app.globe_open {
+        let content = render_globe(app, width.saturating_sub(2), body_h.saturating_sub(2));
+        app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
+        lines.extend(box_frame("Globe — drag/arrows rotate · wheel zoom · space pause · click a marker · Esc back", &content, width, body_h, true, &theme));
     } else if app.detail_full {
         let content = detail_content(app, width.saturating_sub(2));
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
@@ -1173,6 +1340,19 @@ mod tests {
         assert!(c[0].contains('█')); // top row has the 100% column
         let wide = bar_chart(&vec![100.0; 100], 10, 2);
         assert!(wide.iter().all(|l| l.chars().count() == 10));
+    }
+    #[test]
+    fn globe_projection_and_markers() {
+        let (x, y, z) = project(0.0, 0.0, 0.0, 0.0);
+        assert!(z > 0.99 && x.abs() < 1e-9 && y.abs() < 1e-9, "{x},{y},{z}");
+        let (_, _, zb) = project(0.0, std::f64::consts::PI, 0.0, 0.0);
+        assert!(zb < -0.99, "back face must be hidden: {zb}");
+        let (_, _, zr) = project(0.0, 0.0, std::f64::consts::PI / 2.0, 0.0);
+        assert!(zr.abs() < 0.01, "rotated 90deg edge-on: {zr}");
+        let r = mrow(5 * 1_000_000_000, "cpu.user_ticks", 1.0);
+        let (lat, lon) = marker_latlon(&r, 10.0, 3);
+        assert_eq!(lon, 180.0);
+        assert!((25.0..=45.0).contains(&lat), "cpu lat band: {lat}");
     }
     #[test]
     fn mem_min_tracks_later_dip() {
