@@ -226,7 +226,9 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
         let cpu = p.utime + p.stime;
         let rss = p.rss_pages.max(0) as f64 * page;
         if proc_changed(&state.proc_last, key, cpu, rss) {
-            let labels = format!("pid={} starttime={}", p.pid, p.starttime);
+            // comm on every row: consistent label key, and snapshot processes become nameable in reports.
+            let comm_label: String = p.comm.chars().map(|c| if c.is_whitespace() { '_' } else { c }).take(32).collect();
+            let labels = format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm_label);
             out.push(ml("process.cpu_ticks", cpu, "ticks", labels.clone()));
             out.push(ml("process.rss_bytes", rss, "bytes", labels));
             state.proc_last.insert(key, (cpu, rss));
@@ -342,6 +344,16 @@ fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     conn.pragma_update(None, "synchronous", "FULL")?; // batch commits ~1s: durability cost negligible (see findings)
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     if v == 0 { conn.pragma_update(None, "user_version", 1)?; }
+    Ok(conn)
+}
+/// Query commands must not mutate the DB (no DDL/pragmas, no file creation):
+/// a missing DB is an error here, unlike open_db which initializes it.
+fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    if !path.is_file() {
+        return Err(format!("database not found: {}", path.display()).into());
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     Ok(conn)
 }
 fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) -> rusqlite::Result<usize> {
@@ -495,18 +507,25 @@ fn json_escape(s: &str) -> String {
     o
 }
 fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let conn = open_db(path)?;
+    let conn = open_db_readonly(path)?;
     let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     type SessionRow = (i64, i64, Option<i64>, i64, i64, i64, i64); // id,start,end,dropped,inserted,metrics,events
     let mut sessions: Vec<SessionRow> = Vec::new();
+    let counts = |sql: &str| -> Result<HashMap<i64, i64>, Box<dyn std::error::Error>> {
+        let mut map = HashMap::new();
+        let mut st = conn.prepare(sql)?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows { let (id, n) = r?; map.insert(id, n); }
+        Ok(map)
+    };
+    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics GROUP BY session_id")?;
+    let ecounts = counts("SELECT session_id,COUNT(*) FROM events GROUP BY session_id")?;
     {
         let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
         for r in rows {
             let (id, started, ended, dropped, inserted) = r?;
-            let n: i64 = conn.query_row("SELECT COUNT(*) FROM metrics WHERE session_id=?1", params![id], |x| x.get(0))?;
-            let e: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE session_id=?1", params![id], |x| x.get(0))?;
-            sessions.push((id, started, ended, dropped, inserted, n, e));
+            sessions.push((id, started, ended, dropped, inserted, mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0)));
         }
     }
     if json {
@@ -527,7 +546,7 @@ fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>>
 #[derive(Default)]
 struct TimelineRow {
     elapsed: i64, wall: i64, is_metric: bool, name: String,
-    value: Option<f64>, quality: String, labels: String, source: String, payload: String, text: String,
+    value: Option<f64>, quality: String, labels: String, source: String, payload: String,
 }
 #[derive(Default, Clone)]
 struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Option<String>, kind: Option<String> }
@@ -554,8 +573,7 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
     for r in rows {
         let (el, wall, metric, v, q, labels) = r?;
-        let val = v.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
-        out.push(TimelineRow { elapsed: el, wall, is_metric: true, text: format!("METRIC {metric}={val} q={q} {labels}"), name: metric, value: v, quality: q, labels, ..Default::default() });
+        out.push(TimelineRow { elapsed: el, wall, is_metric: true, name: metric, value: v, quality: q, labels, ..Default::default() });
     }
     drop(st);
     let (mut esql, mut evals) = ("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
@@ -569,13 +587,13 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     for r in rows {
         let (el, wall, kind, src, payload) = r?;
-        out.push(TimelineRow { elapsed: el, wall, is_metric: false, text: format!("EVENT {kind} src={src} {payload}"), name: kind, source: src, payload, ..Default::default() });
+        out.push(TimelineRow { elapsed: el, wall, is_metric: false, name: kind, source: src, payload, ..Default::default() });
     }
     out.sort_by_key(|r| r.elapsed);
     Ok(out)
 }
 fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
-    let conn = open_db(path)?;
+    let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 {
         println!("{}", if json { "[]" } else { "no sessions" });
@@ -597,13 +615,20 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
         println!("[{}]", items.join(","));
     } else {
         for r in rows.iter().take(limit) {
-            println!("+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), r.text);
+            // Text form built only here: JSON mode never pays for it.
+            let text = if r.is_metric {
+                let val = r.value.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
+                format!("METRIC {}={} q={} {}", r.name, val, r.quality, r.labels)
+            } else {
+                format!("EVENT {} src={} {}", r.name, r.source, r.payload)
+            };
+            println!("+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), text);
         }
     }
     Ok(())
 }
 fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::error::Error>> {
-    let conn = open_db(path)?;
+    let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 { println!("no sessions"); return Ok(()); }
     let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -636,7 +661,10 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     if cnt > 0 { println!("cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
     // Memory low-water mark, with when it happened.
     if let Ok((mn, tot, at)) = conn.query_row("SELECT (SELECT MIN(value) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes'),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns LIMIT 1),(SELECT elapsed_ns FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY value ASC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))) {
-        if let (Some(mn), true) = (mn, tot > 0.0) { println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
+        if let (Some(mn), true) = (mn, tot > 0.0) {
+            println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
+            if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
+        }
     }
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
     {
@@ -645,11 +673,14 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
         let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
         for r in rows { drows.push(r?); }
         drop(st);
-        let peaks = peak_rates(drows.iter().map(|(l, m, e, v)| (l.as_str(), m.as_str(), *e, *v)));
+        let (peaks, disk_flags) = peak_rates(drows.iter().map(|(l, m, e, v)| (l.as_str(), m.as_str(), *e, *v)));
         if !peaks.is_empty() {
             println!("\n## Peak disk rates (counter deltas; parent+partition counters overlap, do not sum)");
             for ((dev, metric), (rate, at)) in &peaks {
                 println!("{dev} {metric} peak={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
+            }
+            for ((dev, metric), rate, at) in &disk_flags {
+                println!("FLAG {dev} {metric}={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
             }
         }
     }
@@ -662,8 +693,11 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     drop(st);
     let mut deltas: Vec<_> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
     deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    println!("\n## Top processes by CPU ticks delta (labels=pid,starttime)");
-    for (d, k) in deltas.iter().take(10) { println!("{k}: +{d:.0} ticks"); }
+    println!("\n## Top processes by CPU ticks delta (labels=pid,starttime,comm)");
+    for (d, k) in deltas.iter().take(10) {
+        let comm = label_value(k, "comm").unwrap_or("?");
+        println!("{comm} [{k}]: +{d:.0} ticks");
+    }
     println!("\n## Events");
     let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
@@ -675,9 +709,13 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
 /// already counts them inside user/nice, so summing them double-counts.
 /// (dev=…, metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
 /// resets/decreases yield no interval. labels look like "dev=nvme0n1".
-fn peak_rates<'a>(rows: impl Iterator<Item = (&'a str, &'a str, i64, f64)>) -> std::collections::BTreeMap<(String, String), (f64, i64)> {
+type DiskKey = (String, String); // (dev, metric)
+type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)
+type DiskFlags = Vec<(DiskKey, f64, i64)>; // intervals over 100 MB/s: (key, bytes/s, elapsed_ns)
+fn peak_rates<'a>(rows: impl Iterator<Item = (&'a str, &'a str, i64, f64)>) -> (DiskPeaks, DiskFlags) {
     let mut last: std::collections::HashMap<(String, String), (i64, f64)> = Default::default();
     let mut peaks: std::collections::BTreeMap<(String, String), (f64, i64)> = Default::default();
+    let mut flags: Vec<((String, String), f64, i64)> = Vec::new(); // intervals over 100 MB/s
     for (labels, metric, el, v) in rows {
         let dev = labels.strip_prefix("dev=").unwrap_or(labels).to_string();
         let key = (dev, metric.to_string());
@@ -686,13 +724,14 @@ fn peak_rates<'a>(rows: impl Iterator<Item = (&'a str, &'a str, i64, f64)>) -> s
             let dv = v - pv;
             if dt > 0.0 && dv >= 0.0 {
                 let rate = dv / dt;
+                if rate > 100e6 { flags.push((key.clone(), rate, el)); }
                 let e = peaks.entry(key.clone()).or_insert((0.0, el));
                 if rate > e.0 { *e = (rate, el); }
             }
         }
         last.insert(key, (el, v));
     }
-    peaks
+    (peaks, flags)
 }
 fn cpu_totals<'a>(rows: impl Iterator<Item = (i64, &'a str, f64)>) -> std::collections::BTreeMap<i64, (f64, f64)> {
     let mut by_t: std::collections::BTreeMap<i64, (f64, f64)> = Default::default();
@@ -719,6 +758,10 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     }
     tx.commit()?;
     Ok(drop_ids.len())
+}
+fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    labels.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix))
 }
 fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = open_db(path)?;
@@ -862,9 +905,18 @@ mod tests {
             ("dev=sda", "disk.read_bytes", 0, 0.0),
             ("dev=sda", "disk.read_bytes", 2 * s, 100e6), // 50 MB/s over 2s
         ];
-        let p = peak_rates(rows.iter().copied());
+        let (p, flags) = peak_rates(rows.iter().copied());
+        assert!(flags.is_empty()); // 100 MB/s exactly is not over the flag threshold
         assert_eq!(p[&("sda".into(), "disk.write_bytes".into())], (100e6, s));
         assert_eq!(p[&("sda".into(), "disk.read_bytes".into())], (50e6, 2 * s));
+    }
+    #[test]
+    fn label_value_parses_keys() {
+        let l = "pid=7 starttime=42 comm=weird_name";
+        assert_eq!(label_value(l, "pid"), Some("7"));
+        assert_eq!(label_value(l, "comm"), Some("weird_name"));
+        assert_eq!(label_value(l, "nope"), None);
+        assert_eq!(label_value("comm=a=b", "comm"), Some("a=b"));
     }
     #[test]
     fn meminfo_bytes() {

@@ -4,18 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 
-fn bin() -> &'static str { env!("CARGO_BIN_EXE_blackbox") }
-fn tmpdb(name: &str) -> (String, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("blackbox-stress-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = dir.join("bb.db");
-    (db.to_string_lossy().into_owned(), dir)
-}
-fn run(args: &[&str]) -> (bool, String, String) {
-    let o = Command::new(bin()).args(args).output().expect("run");
-    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
-}
+mod common;
+use common::{bin, run, tmpdb};
 fn json_int(s: &str, key: &str) -> i64 {
     let at = s.find(key).expect(key);
     let rest = &s[at + key.len()..];
