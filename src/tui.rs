@@ -82,6 +82,7 @@ enum Key {
     Home,
     End,
     CtrlC,
+    CtrlP,
     Mouse { code: u32, x: u16, y: u16, release: bool },
     Other,
 }
@@ -135,6 +136,9 @@ impl InputParser {
         let b = *self.buf.first()?;
         match b {
             3 => { self.buf.drain(..1); Some(Key::CtrlC) }
+            16 => { self.buf.drain(..1); Some(Key::CtrlP) }
+            21 => { self.buf.drain(..1); Some(Key::PageUp) }   // Ctrl-U
+            4 => { self.buf.drain(..1); Some(Key::PageDown) } // Ctrl-D
             b'\r' | b'\n' => { self.buf.drain(..1); Some(Key::Enter) }
             b'\t' => { self.buf.drain(..1); Some(Key::Tab) }
             127 | 8 => { self.buf.drain(..1); Some(Key::Backspace) }
@@ -215,6 +219,66 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
     out
 }
 
+// ---------- themes ----------
+#[derive(Clone, Copy)]
+struct Theme {
+    name: &'static str,
+    accent: (u8, u8, u8),
+    accent2: (u8, u8, u8),
+    cpu: (u8, u8, u8),
+    mem: (u8, u8, u8),
+    disk: (u8, u8, u8),
+    proc: (u8, u8, u8),
+    net: (u8, u8, u8),
+}
+const THEMES: &[Theme] = &[
+    Theme { name: "Midnight", accent: (0, 229, 255), accent2: (255, 0, 200), cpu: (255, 176, 0), mem: (0, 200, 255), disk: (255, 80, 220), proc: (80, 255, 140), net: (80, 140, 255) },
+    Theme { name: "Matrix", accent: (0, 255, 65), accent2: (0, 180, 90), cpu: (140, 255, 140), mem: (0, 220, 160), disk: (170, 255, 170), proc: (0, 255, 65), net: (90, 200, 120) },
+    Theme { name: "Sunset", accent: (255, 110, 64), accent2: (255, 45, 120), cpu: (255, 160, 0), mem: (255, 220, 120), disk: (255, 80, 80), proc: (255, 200, 80), net: (255, 140, 180) },
+    Theme { name: "Mono", accent: (220, 220, 220), accent2: (140, 140, 140), cpu: (200, 200, 200), mem: (170, 170, 170), disk: (230, 230, 230), proc: (150, 150, 150), net: (190, 190, 190) },
+];
+fn rgb_fg(c: (u8, u8, u8)) -> String { format!("\x1b[38;2;{};{};{}m", c.0, c.1, c.2) }
+fn rgb_bg(c: (u8, u8, u8)) -> String { format!("\x1b[48;2;{};{};{}m", c.0, c.1, c.2) }
+fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
+    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round().clamp(0.0, 255.0) as u8;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+/// Per-character truecolor gradient with a moving phase (animated header).
+fn gradient_text(plain: &str, width: usize, phase: usize, theme: &Theme) -> String {
+    let mut out = String::new();
+    let span = (width * 2).max(1);
+    for (i, ch) in plain.chars().take(width).enumerate() {
+        let p = ((i + phase) % span) as f64 / width.max(1) as f64;
+        let f = if p <= 1.0 { p } else { 2.0 - p };
+        out.push_str(&rgb_fg(lerp(theme.accent, theme.accent2, f)));
+        out.push(ch);
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+/// Multi-row block chart: values 0..100 -> height lines, downsampled by max to width.
+fn bar_chart(values: &[f64], width: usize, height: usize) -> Vec<String> {
+    if width == 0 || height == 0 || values.is_empty() { return Vec::new(); }
+    let sampled: Vec<f64> = if values.len() <= width {
+        values.to_vec()
+    } else {
+        let step = values.len().div_ceil(width);
+        values.chunks(step).map(|c| c.iter().cloned().fold(0.0f64, f64::max)).collect()
+    };
+    let mut lines = Vec::new();
+    for row in (0..height).rev() {
+        let mut line = String::new();
+        for v in &sampled {
+            let level = (v / 100.0).clamp(0.0, 1.0) * height as f64;
+            let fill = level - row as f64;
+            line.push(if fill >= 1.0 { '█' } else if fill >= 0.5 { '▄' } else { ' ' });
+        }
+        while line.chars().count() < width { line.push(' '); }
+        lines.push(line);
+    }
+    lines
+}
+
 // ---------- data / summary ----------
 #[derive(Clone, Copy, PartialEq)]
 enum TypeMode { All, Metrics, Events }
@@ -224,9 +288,9 @@ struct Summary {
     mem_min: Option<(f64, i64)>,       // (% available, elapsed_ns)
     disk_peak: Option<(String, f64, i64)>, // (dev, MB/s, elapsed_ns) write peak
     top_procs: Vec<(String, f64)>,   // (comm, cpu ticks delta), desc, max 3
-    spark: String,
+    cpu_buckets: Vec<f64>,
 }
-fn sparkline(rows: &[TimelineRow]) -> String {
+fn cpu_buckets(rows: &[TimelineRow]) -> Vec<f64> {
     // Per-second CPU busy buckets from aggregate counters present in rows.
     let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
     for r in rows {
@@ -234,10 +298,10 @@ fn sparkline(rows: &[TimelineRow]) -> String {
             if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
         }
     }
-    if cpu_rows.is_empty() { return String::new(); }
-    let by_t = match cpu_totals(cpu_rows.into_iter().map(Ok)) { Ok(m) => m, Err(_) => return String::new() };
+    if cpu_rows.is_empty() { return Vec::new(); }
+    let by_t = match cpu_totals(cpu_rows.into_iter().map(Ok)) { Ok(m) => m, Err(_) => return Vec::new() };
     let pts: Vec<_> = by_t.iter().collect();
-    if pts.len() < 2 { return String::new(); }
+    if pts.len() < 2 { return Vec::new(); }
     let start = pts[0].0;
     let mut buckets: Vec<f64> = Vec::new();
     for w in pts.windows(2) {
@@ -247,8 +311,7 @@ fn sparkline(rows: &[TimelineRow]) -> String {
         if idx >= buckets.len() { buckets.resize(idx + 1, 0.0); }
         buckets[idx] = buckets[idx].max(busy);
     }
-    const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    buckets.iter().map(|b| BLOCKS[((b / 100.0) * 8.0).round().clamp(0.0, 8.0) as usize]).collect()
+    buckets
 }
 fn summarize(rows: &[TimelineRow]) -> Summary {
     let duration_s = rows.last().map(|r| r.elapsed as f64 / 1e9).unwrap_or(0.0);
@@ -281,7 +344,9 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
             .map(|(v, el)| (v / mem_total * 100.0, el))
     } else { None };
     let (peaks, _) = peak_rates(rows.iter().filter(|r| r.is_metric && (r.name == "disk.write_bytes" || r.name == "disk.read_bytes")).map(|r| Ok((r.labels.clone(), r.name.clone(), r.elapsed, r.value.unwrap_or(0.0))))).unwrap_or_default();
-    let disk_peak = peaks.iter().filter(|((_, m), _)| m == "disk.write_bytes").max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal)).map(|((dev, _), (rate, el))| (dev.clone(), *rate / 1e6, *el));
+    let disk_peak = peaks.iter().filter(|((_, m), _)| m == "disk.write_bytes")
+        .max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal).then(b.0 .0.len().cmp(&a.0 .0.len())))
+        .map(|((dev, _), (rate, el))| (dev.clone(), *rate / 1e6, *el));
     // Top process by cpu delta.
     let mut first: HashMap<String, f64> = Default::default();
     let mut last: HashMap<String, f64> = Default::default();
@@ -293,7 +358,7 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
     let mut deltas: Vec<(f64, String)> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
     deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
-    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, spark: sparkline(rows) }
+    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets(rows) }
 }
 fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
     match mode {
@@ -334,6 +399,57 @@ fn detail_lines(r: &TimelineRow) -> Vec<String> {
     v
 }
 
+// ---------- command palette ----------
+const PALETTE_COMMANDS: &[(&str, &str)] = &[
+    ("quit", "Quit"),
+    ("top", "Go to top"),
+    ("bottom", "Go to bottom"),
+    ("refresh", "Refresh data"),
+    ("auto", "Toggle auto-refresh"),
+    ("follow", "Toggle follow mode"),
+    ("sort", "Cycle sort mode"),
+    ("type-all", "Show all rows"),
+    ("type-metrics", "Metrics only"),
+    ("type-events", "Events only"),
+    ("filter", "Filter timeline..."),
+    ("clear-filter", "Clear filter"),
+    ("theme", "Cycle color theme"),
+    ("detail", "Toggle fullscreen detail"),
+    ("help", "Help overlay"),
+    ("split-inc", "Widen timeline"),
+    ("split-dec", "Narrow timeline"),
+    ("bookmark", "Toggle bookmark on row"),
+    ("bookmark-next", "Next bookmark"),
+    ("bookmark-prev", "Previous bookmark"),
+    ("jump-peak", "Jump to peak value"),
+    ("jump-trough", "Jump to trough value"),
+];
+fn fuzzy_score(query: &str, candidate: &str) -> Option<u32> {
+    if query.is_empty() { return Some(50); }
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let c: Vec<char> = candidate.to_lowercase().chars().collect();
+    let mut score: i32 = 100;
+    let mut qi = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut prev_sep = true;
+    for (ci, &ch) in c.iter().enumerate() {
+        if qi < q.len() && ch == q[qi] {
+            if prev_sep { score += 15; }
+            if prev_match == Some(ci.wrapping_sub(1)) && ci > 0 { score += 10; }
+            if qi == 0 { score -= ci as i32; }
+            prev_match = Some(ci);
+            qi += 1;
+        }
+        prev_sep = matches!(ch, ' ' | '-' | '_' | '/' | ':');
+    }
+    if qi == q.len() { Some(score.max(0) as u32) } else { None }
+}
+fn palette_filtered<'a>(query: &str, cmds: &'a [(&'static str, &'static str)]) -> Vec<(&'a str, &'a str, u32)> {
+    let mut out: Vec<(&'a str, &'a str, u32)> = cmds.iter().filter_map(|(id, title)| fuzzy_score(query, title).map(|s| (*id, *title, s))).collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(b.1)));
+    out
+}
+
 // ---------- app state ----------
 struct Loaded { session: i64, session_open: bool, summary: Summary, rows: Vec<TimelineRow>, truncated: bool }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
@@ -364,7 +480,7 @@ impl Layout {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Normal, FilterInput, Help }
+enum Mode { Normal, FilterInput, Help, Palette }
 struct App {
     loaded: Loaded,
     view: Vec<usize>,
@@ -386,10 +502,16 @@ struct App {
     layout: Layout,
     frame_count: u64,
     last_click: Option<(Instant, u16, u16)>,
+    theme_idx: usize,
+    split_pct: usize,
+    palette_query: String,
+    palette_index: usize,
+    mouse_down: bool,
+    bookmarks: std::collections::HashSet<usize>,
 }
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new() };
         a.rebuild_view();
         a
     }
@@ -412,6 +534,7 @@ impl App {
         if self.selected < self.scroll { self.scroll = self.selected; }
         if self.selected >= self.scroll + h && h > 0 { self.scroll = self.selected + 1 - h; }
     }
+    fn theme(&self) -> &Theme { &THEMES[self.theme_idx % THEMES.len()] }
     fn selected_row(&self) -> Option<&TimelineRow> {
         self.view.get(self.selected).map(|&i| &self.loaded.rows[i])
     }
@@ -427,10 +550,90 @@ impl App {
             Err(e) => { self.status = format!("refresh failed: {e}"); }
         }
     }
+    fn cycle_sort(&mut self) {
+        self.sort_mode = match self.sort_mode { SortMode::Chrono => SortMode::Name, SortMode::Name => SortMode::Value, SortMode::Value => SortMode::Chrono };
+        self.status = format!("sort: {:?}", self.sort_mode);
+        self.rebuild_view();
+    }
+    fn toggle_bookmark(&mut self) {
+        if let Some(&ri) = self.view.get(self.selected) {
+            if self.bookmarks.contains(&ri) { self.bookmarks.remove(&ri); self.status = "bookmark removed".into(); }
+            else { self.bookmarks.insert(ri); self.status = "bookmark ◆ set".into(); }
+        }
+    }
+    fn jump_bookmark(&mut self, forward: bool) {
+        if self.bookmarks.is_empty() { self.status = "no bookmarks".into(); return; }
+        let cur = self.view.get(self.selected).copied().unwrap_or(0);
+        let target = if forward {
+            self.bookmarks.iter().filter(|&&b| b > cur).min().copied().or_else(|| self.bookmarks.iter().min().copied())
+        } else {
+            self.bookmarks.iter().filter(|&&b| b < cur).max().copied().or_else(|| self.bookmarks.iter().max().copied())
+        };
+        if let Some(ri) = target {
+            if let Some(pos) = self.view.iter().position(|&i| i == ri) { self.selected = pos; }
+            else { self.status = "bookmark not in current filter".into(); }
+        }
+    }
+    fn jump_extreme(&mut self, peak: bool) {
+        let best = self.view.iter().enumerate().filter_map(|(pos, &ri)| self.loaded.rows[ri].value.map(|v| (pos, v)))
+            .max_by(|a, b| if peak { a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) } else { b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) });
+        if let Some((pos, v)) = best { self.selected = pos; self.status = format!("{} value {v}", if peak { "peak" } else { "trough" }); }
+        else { self.status = "no numeric rows in view".into(); }
+    }
+    fn run_palette(&mut self, id: &str) -> bool {
+        match id {
+            "quit" => return true,
+            "top" => { self.selected = 0; self.scroll = 0; }
+            "bottom" => { self.selected = self.view.len().saturating_sub(1); }
+            "refresh" => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
+            "auto" => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
+            "follow" => { self.follow = !self.follow; self.status = format!("follow {}", if self.follow { "on" } else { "off" }); if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; } }
+            "sort" => self.cycle_sort(),
+            "type-all" => { self.type_mode = TypeMode::All; self.rebuild_view(); }
+            "type-metrics" => { self.type_mode = TypeMode::Metrics; self.rebuild_view(); }
+            "type-events" => { self.type_mode = TypeMode::Events; self.rebuild_view(); }
+            "filter" => { self.mode = Mode::FilterInput; self.filter_draft = self.filter_text.clone(); self.filter_before = self.filter_text.clone(); }
+            "clear-filter" => { self.filter_text.clear(); self.filter_draft.clear(); self.rebuild_view(); }
+            "theme" => { self.theme_idx = (self.theme_idx + 1) % THEMES.len(); self.status = format!("theme: {}", self.theme().name); }
+            "detail" => { self.detail_full = !self.detail_full; }
+            "help" => { self.mode = Mode::Help; }
+            "split-inc" => { self.split_pct = (self.split_pct + 5).min(75); }
+            "split-dec" => { self.split_pct = self.split_pct.saturating_sub(5).max(40); }
+            "bookmark" => self.toggle_bookmark(),
+            "bookmark-next" => self.jump_bookmark(true),
+            "bookmark-prev" => self.jump_bookmark(false),
+            "jump-peak" => self.jump_extreme(true),
+            "jump-trough" => self.jump_extreme(false),
+            _ => {}
+        }
+        false
+    }
     fn handle_mouse(&mut self, code: u32, x: u16, y: u16, release: bool) {
-        if release { return; }
+        if release { self.mouse_down = false; return; }
         let (x, y) = (x.saturating_sub(1) as usize, y.saturating_sub(1) as usize); // SGR coords are 1-based
         let in_rect = |r: &(usize, usize, usize, usize)| Layout::contains(r, x, y);
+        if self.mode == Mode::Palette && code & 64 != 0 {
+            let n = palette_filtered(&self.palette_query, PALETTE_COMMANDS).len();
+            if n > 0 {
+                self.palette_index = if code & 1 == 1 { (self.palette_index + 1).min(n - 1) } else { self.palette_index.saturating_sub(1) };
+            }
+            return;
+        }
+        //Scrollbar drag / row drag: motion with left button held (code bit5 + button 0).
+        if code & 32 != 0 && code & 3 == 0 && self.mouse_down && in_rect(&self.layout.timeline) {
+            self.focus = Focus::Timeline;
+            let (_, ty, tw, _) = self.layout.timeline;
+            let data_top = ty + 1;
+            let visible = self.layout.timeline_visible.max(1);
+            if x == tw.saturating_sub(2) + self.layout.timeline.0 && self.view.len() > visible && y >= data_top {
+                let frac = (y - data_top) as f64 / (visible.saturating_sub(1).max(1) as f64);
+                self.selected = ((frac * (self.view.len() - 1) as f64) as usize).min(self.view.len().saturating_sub(1));
+            } else if y >= data_top {
+                let idx = self.scroll + (y - data_top);
+                if idx < self.view.len() { self.selected = idx; }
+            }
+            return;
+        }
         if code & 64 != 0 {
             // Wheel: bit0 = 0 up, 1 down. Over detail pane scrolls detail, else moves selection.
             let down = code & 1 == 1;
@@ -444,6 +647,7 @@ impl App {
             return;
         }
         if code & 3 != 0 { return; } // left button only
+        self.mouse_down = true;
         // Double-click on the timeline opens fullscreen detail.
         let now = Instant::now();
         let is_double = matches!(self.last_click, Some((t0, px, py)) if px as usize == x && py as usize == y && now.duration_since(t0) < Duration::from_millis(400));
@@ -488,6 +692,22 @@ impl App {
                 Key::Char(c) => { self.filter_draft.push(c); self.filter_text = self.filter_draft.clone(); self.rebuild_view(); }
                 _ => {}
             },
+            Mode::Palette => match k {
+                Key::CtrlC => return true,
+                Key::Esc | Key::CtrlP => { self.mode = Mode::Normal; }
+                Key::Enter => {
+                    let chosen = palette_filtered(&self.palette_query, PALETTE_COMMANDS).get(self.palette_index).map(|(id, _, _)| *id);
+                    self.mode = Mode::Normal;
+                    if let Some(id) = chosen { if self.run_palette(id) { return true; } }
+                }
+                Key::Backspace => { self.palette_query.pop(); self.palette_index = 0; }
+                Key::Char(c) => { self.palette_query.push(c); self.palette_index = 0; }
+                Key::Down => { let n = palette_filtered(&self.palette_query, PALETTE_COMMANDS).len(); if n > 0 { self.palette_index = (self.palette_index + 1).min(n - 1); } }
+                Key::Up => { self.palette_index = self.palette_index.saturating_sub(1); }
+                Key::PageDown => { let n = palette_filtered(&self.palette_query, PALETTE_COMMANDS).len(); if n > 0 { self.palette_index = (self.palette_index + 10).min(n - 1); } }
+                Key::PageUp => { self.palette_index = self.palette_index.saturating_sub(10); }
+                _ => {}
+            },
             Mode::Help => match k {
                 Key::Esc | Key::Char('?') => { self.mode = Mode::Normal; }
                 Key::Char('q') => return true,
@@ -518,14 +738,19 @@ impl App {
                     Key::Char('h') | Key::Char('a') => { self.focus = Focus::Timeline; }
                     Key::Char('m') => { self.type_mode = if self.type_mode == TypeMode::Metrics { TypeMode::All } else { TypeMode::Metrics }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
                     Key::Char('e') => { self.type_mode = if self.type_mode == TypeMode::Events { TypeMode::All } else { TypeMode::Events }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
-                    Key::Char('o') => {
-                        self.sort_mode = match self.sort_mode { SortMode::Chrono => SortMode::Name, SortMode::Name => SortMode::Value, SortMode::Value => SortMode::Chrono };
-                        self.status = format!("sort: {:?}", self.sort_mode);
-                        self.rebuild_view();
-                    }
+                    Key::CtrlP => { self.mode = Mode::Palette; self.palette_query.clear(); self.palette_index = 0; }
+                    Key::Char('t') => { self.theme_idx = (self.theme_idx + 1) % THEMES.len(); self.status = format!("theme: {}", self.theme().name); }
+                    Key::Char('[') => { self.split_pct = self.split_pct.saturating_sub(5).max(40); }
+                    Key::Char(']') => { self.split_pct = (self.split_pct + 5).min(75); }
+                    Key::Char('o') => self.cycle_sort(),
                     Key::Char('f') => { self.follow = !self.follow; self.status = format!("follow {}", if self.follow { "on" } else { "off" }); if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; } }
                     Key::Char('A') => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
                     Key::Char('r') => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
+                    Key::Char('b') => self.toggle_bookmark(),
+                    Key::Char('n') => self.jump_bookmark(true),
+                    Key::Char('N') => self.jump_bookmark(false),
+                    Key::Char('v') => self.jump_extreme(true),
+                    Key::Char('V') => self.jump_extreme(false),
                     Key::Down | Key::Char('j') | Key::Char('s') => {
                         if self.focus == Focus::Detail { self.detail_scroll = self.detail_scroll.saturating_add(1); }
                         else if self.selected + 1 < self.view.len() { self.selected += 1; }
@@ -565,35 +790,56 @@ const HELP_LINES: &[&str] = &[
     "  f                      follow newest rows on refresh",
     "  Tab / h / l / a / d    focus timeline <-> detail panes",
     "  Enter                  fullscreen detail (Esc/Enter/q closes)",
+    "  Ctrl+P                 command palette    t   cycle color theme",
+    "  [ / ]                  resize timeline split",
+    "  b / n / N              bookmark row / next / previous bookmark ◆",
+    "  v / V                  jump to peak / trough value in view",
     "  r                      refresh now        A   auto-refresh 2s (toggle)",
     "  ?                      this help          q / Esc / Ctrl-C   quit",
     "",
     "--since/--until/--metric/--kind CLI filters apply at load; lists cap at 50000 rows.",
 ];
-fn family_color(r: &TimelineRow) -> &'static str {
+fn family_color(r: &TimelineRow, theme: &Theme) -> String {
     if !r.is_metric {
-        return "\x1b[37m"; // events: white
+        return rgb_fg(theme.accent2);
     }
     if r.name.starts_with("cpu.") {
-        "\x1b[33m" // yellow
+        rgb_fg(theme.cpu)
     } else if r.name.starts_with("mem.") {
-        "\x1b[36m" // cyan
+        rgb_fg(theme.mem)
     } else if r.name.starts_with("disk.") {
-        "\x1b[35m" // magenta
+        rgb_fg(theme.disk)
     } else if r.name.starts_with("process.") {
-        "\x1b[32m" // green
+        rgb_fg(theme.proc)
     } else if r.name.starts_with("net.") {
-        "\x1b[34m" // blue
+        rgb_fg(theme.net)
     } else {
-        "\x1b[90m" // thermal/battery/etc: dim
+        "\x1b[90m".to_string()
     }
 }
-fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool) -> String {
-    let base = if selected { "\x1b[1;7m" } else { family_color(row) };
+fn family_icon(r: &TimelineRow) -> &'static str {
+    if !r.is_metric {
+        return "★";
+    }
+    if r.name.starts_with("cpu.") {
+        "●"
+    } else if r.name.starts_with("mem.") {
+        "■"
+    } else if r.name.starts_with("disk.") {
+        "◆"
+    } else if r.name.starts_with("process.") {
+        "▲"
+    } else if r.name.starts_with("net.") {
+        "▼"
+    } else {
+        "○"
+    }
+}
+fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool, theme: &Theme) -> String {
+    let base = if selected { format!("\x1b[1m{}{}", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { family_color(row, theme) };
     if needle_lower.is_empty() {
         return format!("{base}{plain}\x1b[0m");
     }
-    // ASCII-insensitive search: to_ascii_lowercase preserves byte positions.
     if let Some(idx) = plain.to_ascii_lowercase().find(needle_lower) {
         let (before, rest) = plain.split_at(idx);
         let (matched, after) = rest.split_at(needle_lower.len());
@@ -606,42 +852,50 @@ fn gauge(pct: f64, w: usize) -> String {
     let filled = ((pct / 100.0) * w as f64).round().clamp(0.0, w as f64) as usize;
     "█".repeat(filled) + &"░".repeat(w - filled)
 }
-fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool) -> Vec<String> {
+fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool, theme: &Theme) -> Vec<String> {
     if w == 0 || h == 0 { return Vec::new(); }
-    let border = if focused { "\x1b[1;36m" } else { "\x1b[90m" };
+    let border = if focused { format!("\x1b[1m{}", rgb_fg(theme.accent)) } else { "\x1b[90m".to_string() };
+    let (tl, tr, bl, br, vert, horiz) = if focused { ("┏", "┓", "┗", "┛", "┃", "━") } else { ("╭", "╮", "╰", "╯", "│", "─") };
     let inner = w.saturating_sub(2);
-    let mut top = format!("╭─ {title} ");
-    while top.chars().count() < w - 1 { top.push('─'); }
-    top.push('╮');
+    let mut top = format!("{tl}{horiz} {title} ");
+    while top.chars().count() < w - 1 { top.push_str(horiz); }
+    top.push_str(tr);
     let mut lines = vec![format!("{border}{top}\x1b[0m")];
     if h >= 2 {
         for i in 0..h - 2 {
             let c = content.get(i).cloned().unwrap_or_else(|| " ".repeat(inner));
-            lines.push(format!("{border}│\x1b[0m{c}{border}│\x1b[0m"));
+            lines.push(format!("{border}{vert}\x1b[0m{c}{border}{vert}\x1b[0m"));
         }
-        lines.push(format!("{border}╰{}╯\x1b[0m", "─".repeat(inner)));
+        lines.push(format!("{border}{bl}{}{br}\x1b[0m", horiz.repeat(inner)));
     }
     lines
 }
 fn summary_content(app: &App, w: usize) -> Vec<String> {
     let s = &app.loaded.summary;
+    let theme = app.theme();
     let mut out: Vec<String> = Vec::new();
     if let Some((p, el)) = s.cpu_peak { out.push(trunc(&format!("cpu peak {:.1}% busy at +{}s", p, el / 1_000_000_000), w)); }
-    if !s.spark.is_empty() {
-        let spark_w = w.saturating_sub(5);
-        let spark: String = s.spark.chars().rev().take(spark_w).collect::<String>().chars().rev().collect();
-        out.push(trunc(&format!("cpu {spark}"), w));
+    if !s.cpu_buckets.is_empty() {
+        let chart_w = w.saturating_sub(5);
+        for line in bar_chart(&s.cpu_buckets, chart_w, 4) {
+            let plain = trunc(&format!("cpu {line}"), w);
+            out.push(format!("{}{plain}\x1b[0m", rgb_fg(theme.cpu)));
+        }
     }
     if let Some((m, el)) = s.mem_min {
-        out.push(trunc(&format!("mem {} {:.1}% at +{}s", gauge(m, 10), m, el / 1_000_000_000), w));
+        let plain = trunc(&format!("mem {} {:.1}% at +{}s", gauge(m, 10), m, el / 1_000_000_000), w);
+        out.push(format!("{}{plain}\x1b[0m", rgb_fg(theme.mem)));
     }
-    if let Some((dev, rate, el)) = &s.disk_peak { out.push(trunc(&format!("disk write {:.1} MB/s ({dev}) at +{}s", rate, el / 1_000_000_000), w)); }
+    if let Some((dev, rate, el)) = &s.disk_peak {
+        let plain = trunc(&format!("disk write {:.1} MB/s ({dev}) at +{}s", rate, el / 1_000_000_000), w);
+        out.push(format!("{}{plain}\x1b[0m", rgb_fg(theme.disk)));
+    }
     if !s.top_procs.is_empty() {
         out.push(trunc("top cpu:", w));
         let maxd = s.top_procs[0].1.max(1.0);
         for (comm, d) in s.top_procs.iter().take(3) {
-            let bar = gauge(d / maxd * 100.0, 10);
-            out.push(trunc(&format!(" {comm} {bar} +{d:.0}"), w));
+            let plain = trunc(&format!(" {comm} {} +{d:.0}", gauge(d / maxd * 100.0, 10)), w);
+            out.push(format!("{}{plain}\x1b[0m", rgb_fg(theme.proc)));
         }
     }
     out
@@ -655,6 +909,7 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     if h == 0 || w == 0 { return Vec::new(); }
     if app.loaded.rows.is_empty() { return vec![trunc("no rows in this session", w)]; }
     if app.view.is_empty() { return vec![trunc("no rows match filter", w)]; }
+    let theme = *app.theme();
     let need_bar = app.view.len() > h;
     let text_w = if need_bar { w.saturating_sub(1) } else { w };
     let thumb_len = if need_bar { (h * h / app.view.len()).max(1) } else { 0 };
@@ -663,39 +918,51 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let mut out = Vec::new();
     for (row_i, vi) in (app.scroll..(app.scroll + h).min(app.view.len())).enumerate() {
         let r = &app.loaded.rows[app.view[vi]];
-        let plain = format!("{}+{:>7}.{:<03} {}", if vi == app.selected { "▶" } else { " " },
-            r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, row_text(r));
+        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&app.view[vi]) { "◆" } else { " " };
+        let plain = format!("{}+{:>7}.{:<03} {} {}", marker,
+            r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, family_icon(r), row_text(r));
         let mut line = trunc(&plain, text_w);
         if need_bar {
             let pos = app.scroll + row_i;
             line.push(if pos >= thumb_start && pos < thumb_start + thumb_len { '█' } else { '░' });
         }
-        out.push(colorize_row(&line, r, &needle, vi == app.selected));
+        out.push(colorize_row(&line, r, &needle, vi == app.selected, &theme));
     }
     out
 }
 fn render(app: &mut App, width: usize, height: usize) -> String {
     app.frame_count += 1;
+    let theme = *app.theme();
     let live = app.loaded.session_open;
-    let dot = if live && (app.frame_count / 2).is_multiple_of(2) { "●" } else { "○" };
+    // Pulse animation frames (borrowed idea from design prototype).
+    const PULSE: [&str; 8] = ["○", "◔", "◑", "◕", "●", "◕", "◑", "◔"];
+    let dot = if live { PULSE[((app.frame_count / 2) % 8) as usize] } else { "○" };
     let header_plain = trunc(&format!("▟█▛ BLACKBOX session={} {dot} {} · rows={}/{} · {}s{}",
         app.loaded.session, if live { "live" } else { "ended" }, app.view.len(), app.loaded.rows.len(),
         app.loaded.summary.duration_s as i64, if app.loaded.truncated { " · capped@50k" } else { "" }), width);
-    let mut hchars = header_plain.chars();
-    let logo: String = hchars.by_ref().take(12).collect();
-    let rest: String = hchars.collect();
-    let mut lines: Vec<String> = vec![format!("\x1b[1;36m{logo}\x1b[0m{rest}")];
+    let mut lines: Vec<String> = vec![gradient_text(&header_plain, width, (app.frame_count / 2) as usize, &theme)];
     let body_h = height.saturating_sub(3).max(1);
-    if app.mode == Mode::Help {
+    if app.mode == Mode::Palette {
+        let inner = width.saturating_sub(2);
+        let mut content: Vec<String> = vec![trunc(&format!("> {}█", app.palette_query), inner), trunc("", inner)];
+        let items = palette_filtered(&app.palette_query, PALETTE_COMMANDS);
+        for (i, (_, title, _)) in items.iter().enumerate() {
+            let line = trunc(&format!("{} {title}", if i == app.palette_index { "▶" } else { " " }), inner);
+            content.push(if i == app.palette_index { format!("\x1b[1m{}{}{line}\x1b[0m", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { line });
+        }
+        if items.is_empty() { content.push(trunc("no matching commands", inner)); }
+        app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
+        lines.extend(box_frame("Command palette — Enter run · Esc close", &content, width, body_h, true, &theme));
+    } else if app.mode == Mode::Help {
         let content: Vec<String> = HELP_LINES.iter().map(|l| trunc(l, width.saturating_sub(2))).collect();
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
-        lines.extend(box_frame("Help", &content, width, body_h, false));
+        lines.extend(box_frame("Help", &content, width, body_h, false, &theme));
     } else if app.detail_full {
         let content = detail_content(app, width.saturating_sub(2));
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
-        lines.extend(box_frame("Detail — Enter/Esc/q closes", &content, width, body_h, true));
+        lines.extend(box_frame("Detail — Enter/Esc/q closes", &content, width, body_h, true, &theme));
     } else if width >= 90 {
-        let left_w = width * 62 / 100;
+        let left_w = (width * app.split_pct / 100).clamp(30, width.saturating_sub(20).max(30));
         let right_w = width.saturating_sub(left_w);
         let summary_plain = summary_content(app, right_w.saturating_sub(2));
         let summary_h = (summary_plain.len() + 2).clamp(body_h / 3, body_h.saturating_sub(3).max(body_h / 3));
@@ -704,10 +971,10 @@ fn render(app: &mut App, width: usize, height: usize) -> String {
         app.layout.summary = (left_w, 1, right_w, summary_h);
         app.layout.detail = (left_w, 1 + summary_h, right_w, detail_h);
         let tl = timeline_content(app, left_w.saturating_sub(2), body_h.saturating_sub(2));
-        let left_lines = box_frame("Timeline", &tl, left_w, body_h, app.focus == Focus::Timeline);
-        let sum_lines = box_frame("Summary", &summary_plain, right_w, summary_h, false);
+        let left_lines = box_frame("Timeline", &tl, left_w, body_h, app.focus == Focus::Timeline, &theme);
+        let sum_lines = box_frame("Summary", &summary_plain, right_w, summary_h, false, &theme);
         let det_content = detail_content(app, right_w.saturating_sub(2));
-        let det_lines = box_frame("Detail", &det_content, right_w, detail_h, app.focus == Focus::Detail);
+        let det_lines = box_frame("Detail", &det_content, right_w, detail_h, app.focus == Focus::Detail, &theme);
         let right_lines: Vec<String> = sum_lines.into_iter().chain(det_lines).collect();
         for i in 0..body_h {
             let l = left_lines.get(i).cloned().unwrap_or_else(|| " ".repeat(left_w));
@@ -721,19 +988,20 @@ fn render(app: &mut App, width: usize, height: usize) -> String {
         app.layout.summary = (0, 1 + tl_h, width, bottom_h);
         app.layout.detail = (0, 1 + tl_h, width, bottom_h);
         let tl = timeline_content(app, width.saturating_sub(2), tl_h.saturating_sub(2));
-        lines.extend(box_frame("Timeline", &tl, width, tl_h, app.focus == Focus::Timeline));
+        lines.extend(box_frame("Timeline", &tl, width, tl_h, app.focus == Focus::Timeline, &theme));
         let mut combined = summary_content(app, width.saturating_sub(2));
         combined.push(trunc("───", width.saturating_sub(2)));
         combined.extend(detail_content(app, width.saturating_sub(2)));
-        lines.extend(box_frame("Summary + Detail", &combined, width, bottom_h, app.focus == Focus::Detail));
+        lines.extend(box_frame("Summary + Detail", &combined, width, bottom_h, app.focus == Focus::Detail, &theme));
     }
     let mode_s = match app.mode {
         Mode::FilterInput => format!("/{}█  (live · Enter keep · Esc revert)", app.filter_draft),
+        Mode::Palette => "palette: type to search · ↑↓ select · Enter run · Esc close".to_string(),
         Mode::Help => "? help · Esc close".to_string(),
-        Mode::Normal => format!("q quit · ? help · /filter{:?} · m/e type{} · o sort:{:?} · f follow:{} · Tab focus:{:?} · A auto:{} · wheel+click ok",
+        Mode::Normal => format!("q quit · ? help · ^P palette · /filter{:?} · m/e type{} · o sort:{:?} · f follow:{} · t theme:{} · Tab focus:{:?} · A auto:{} · wheel+click ok",
             app.filter_text,
-            match app.type_mode { TypeMode::All => "all", TypeMode::Metrics => "=metrics only", TypeMode::Events => "=events only" },
-            app.sort_mode, if app.follow { "on" } else { "off" }, app.focus, if app.auto_refresh { "on" } else { "off" }),
+            match app.type_mode { TypeMode::All => "all", TypeMode::Metrics => "=metrics", TypeMode::Events => "=events" },
+            app.sort_mode, if app.follow { "on" } else { "off" }, theme.name, app.focus, if app.auto_refresh { "on" } else { "off" }),
     };
     let status = if app.status.is_empty() { mode_s } else { format!("{}   ({})", mode_s, app.status) };
     lines.push(format!("\x1b[7m{}\x1b[0m", trunc(&status, width)));
@@ -882,8 +1150,29 @@ mod tests {
             rows.push(mrow(sec * 1_000_000_000, "cpu.user_ticks", user));
             rows.push(mrow(sec * 1_000_000_000, "cpu.idle_ticks", idle));
         }
-        let s = sparkline(&rows);
-        assert_eq!(s, "▁▃▃", "got {s:?}"); // 9% -> ▁, 33% -> ▃, 33% -> ▃
+        let b = cpu_buckets(&rows);
+        assert_eq!(b.len(), 3);
+        assert!((b[0] - 9.09).abs() < 0.1 && (b[1] - 33.33).abs() < 0.1 && (b[2] - 33.33).abs() < 0.1, "{b:?}");
+    }
+    #[test]
+    fn ctrl_keys_and_fuzzy() {
+        assert_eq!(parse_keys(&[16]), vec![Key::CtrlP]);
+        assert_eq!(parse_keys(&[21]), vec![Key::PageUp]);
+        assert_eq!(parse_keys(&[4]), vec![Key::PageDown]);
+        assert!(fuzzy_score("gt", "Go to top").is_some());
+        assert!(fuzzy_score("zz", "Go to top").is_none());
+        assert!(fuzzy_score("tm", "Toggle follow mode").unwrap() > fuzzy_score("tm", "Quit").unwrap_or(0));
+        let f = palette_filtered("ref", PALETTE_COMMANDS);
+        assert_eq!(f[0].0, "refresh");
+    }
+    #[test]
+    fn bar_chart_shape() {
+        let c = bar_chart(&[0.0, 50.0, 100.0], 10, 3);
+        assert_eq!(c.len(), 3);
+        assert!(c.iter().all(|l| l.chars().count() == 10));
+        assert!(c[0].contains('█')); // top row has the 100% column
+        let wide = bar_chart(&vec![100.0; 100], 10, 2);
+        assert!(wide.iter().all(|l| l.chars().count() == 10));
     }
     #[test]
     fn mem_min_tracks_later_dip() {

@@ -247,7 +247,15 @@ fn tui_pty_smoke() {
         let _ = stdin.flush();
     });
     let out = child.wait_with_output().expect("tui under script");
-    let s = String::from_utf8_lossy(&out.stdout);
+    let raw = String::from_utf8_lossy(&out.stdout);
+    // Strip ANSI escapes so text assertions survive gradient/color codes.
+    let mut s = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c2 in chars.by_ref() { if c2.is_ascii_alphabetic() || c2 == '~' { break; } }
+        } else { s.push(c); }
+    }
     assert!(s.contains("BLACKBOX"), "no TUI frame rendered:\n{s}");
     assert!(s.contains("Timeline"), "{s}");
     assert!(s.contains("Summary"), "{s}");
