@@ -4,6 +4,14 @@
 
 ### Changed
 
+- Audit fixes: `prune` now requires `--keep-sessions` (bare prune previously
+  defaulted to deleting everything); existing parent directories are no longer
+  chmodded (only newly created ones are 0700) and the DB file is set 0600;
+  second recorder on the same DB rejected via `flock` (`.lock` file, released
+  on any exit incl. SIGKILL); CPU-busy derivation excludes guest/guest_nice
+  (kernel double-count); `timeline` LIMIT applied in SQL instead of loading
+  all rows; Hyprland lines capped at 8 KB (oversized line drops connection);
+  page size cached instead of `sysconf` per tick; clippy clean.
 - Process collector now emits rows only when cpu_ticks/rss actually changed
   (first sight always emits; absence = unchanged, never missing). Measured
   8 s run: process rows 3,304 → 824, DB 456 KB → 196 KB. Steady state over
