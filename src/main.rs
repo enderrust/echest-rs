@@ -4,12 +4,12 @@
 
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -344,6 +344,17 @@ fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn s
 }
 
 // ---------- record ----------
+/// Drain every already-queued Hyprland event without blocking.
+fn drain_events(rx: &Receiver<(String, String, Instant)>) -> Vec<Obs> {
+    let mut out = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok((kind, payload, _)) => out.push(ev(&kind, "hyprland", payload)),
+            Err(_) => break,
+        }
+    }
+    out
+}
 fn cmd_record(db_path: PathBuf, seconds: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
@@ -371,29 +382,13 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>) -> Result<(), Box<dyn std:
     while !STOP.load(Ordering::SeqCst) {
         if deadline.map_or(false, |d| Instant::now() >= d) { break; }
         // drain hyprland events (bounded queue: overflow counted, never silent)
-        let mut rows: Vec<Obs> = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok((kind, payload, at)) => {
-                    let _ = at;
-                    rows.push(ev(&kind, "hyprland", payload));
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
+        let mut rows: Vec<Obs> = drain_events(&rx);
         let d = dropped.load(Ordering::Relaxed);
         if d > dropped_seen {
             rows.push(ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen)));
             dropped_seen = d;
         }
-        let now = Instant::now();
-        for (kind, interval, next) in sched.iter_mut() {
-            if now >= *next {
-                rows.extend(collect(kind, &mut state));
-                *next = next_deadline(*next, *interval, now);
-            }
-        }
+        rows.extend(collect_if_due(&mut sched, &mut state));
         if !rows.is_empty() {
             match insert_batch(&mut conn, session, origin, &rows) {
                 Ok(n) => inserted += n as u64,
@@ -405,30 +400,26 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>) -> Result<(), Box<dyn std:
             Ok((kind, payload, _)) => {
                 let mut rows = vec![ev(&kind, "hyprland", payload)];
                 // Batch whatever else is already queued: one fsync per burst, not per event.
-                loop {
-                    match rx.try_recv() {
-                        Ok((k, p, _)) => rows.push(ev(&k, "hyprland", p)),
-                        Err(_) => break,
-                    }
-                }
+                rows.extend(drain_events(&rx));
                 rows.extend(collect_if_due(&mut sched, &mut state));
-                if let Ok(n) = insert_batch(&mut conn, session, origin, &rows) { inserted += n as u64; }
+                match insert_batch(&mut conn, session, origin, &rows) {
+                    Ok(n) => inserted += n as u64,
+                    Err(e) => eprintln!("storage error (rows not persisted): {e}"), // never fake success
+                }
             }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
         }
     }
     // Drain whatever the reader thread already queued so shutdown loss stays counted, not silent.
-    let mut tail: Vec<Obs> = Vec::new();
-    loop {
-        match rx.try_recv() {
-            Ok((kind, payload, _)) => tail.push(ev(&kind, "hyprland", payload)),
-            Err(_) => break,
-        }
-    }
+    let mut tail: Vec<Obs> = drain_events(&rx);
     let total_dropped = dropped.load(Ordering::Relaxed);
-    tail.push(ev("recorder_stopped", "core", format!("inserted={inserted} dropped_events={total_dropped}")));
+    let expected = inserted + tail.len() as u64 + 1; // +1 for the recorder_stopped event itself
+    tail.push(ev("recorder_stopped", "core", format!("inserted={expected} dropped_events={total_dropped}")));
     tail.extend(collect_if_due(&mut sched, &mut state));
-    let _ = insert_batch(&mut conn, session, origin, &tail);
+    match insert_batch(&mut conn, session, origin, &tail) {
+        Ok(n) => inserted += n as u64,
+        Err(e) => eprintln!("storage error (rows not persisted): {e}"), // never fake success
+    }
     conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
         params![now_ns(), total_dropped as i64, inserted as i64, session])?;
     println!("stopped session={session} inserted={inserted} dropped_events={total_dropped} interrupted={}", STOP.load(Ordering::SeqCst));
@@ -637,9 +628,6 @@ fn main() {
     };
     if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }
 }
-#[allow(dead_code)]
-fn _unused(_: &mut dyn Read) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
