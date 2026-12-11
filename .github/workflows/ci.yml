@@ -4,7 +4,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repo uses SHA-256 object format: checkout v6 handles init for
+      # it (v4 fails with algorithm-mismatch / fetch-by-SHA errors).
+      # fetch-depth: 0 additionally avoids the fetch-by-SHA path entirely.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo build --release

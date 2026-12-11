@@ -21,6 +21,11 @@
   `f` follow mode, fullscreen detail (Enter), Tab focus, `r` refresh,
   `A` auto-refresh, `?` help overlay, `q` quit with terminal restore
   (including on panic). Needs a tty; use `timeline`/`report` otherwise.
+- Renamed the project/binary from BlackBox/`blackbox` to Echest/`echest`
+  (docs, CLI usage, `tarball` prefix, systemd unit `echest.service`).
+  The default database path changed accordingly to
+  `~/.local/share/echest/echest.db` — move an existing DB file manually
+  if you have one at the old path; nothing is migrated automatically.
 - Hyprland discovery now tries all candidate sockets (env-signature first,
   then other instance dirs newest-first): a stale socket file left by a dead
   compositor instance no longer traps reconnects forever (verified by
@@ -48,7 +53,7 @@
   collector deadline instead of a flat 100 ms tick (≤~1 wakeup/s idle);
   `report` adds timestamped memory minimum and per-device peak disk
   read/write rates; `--kind metric|event` work as type filters; systemd user
-  unit in `contrib/blackbox.service` (README "Daily use"); compositor-restart
+  unit in `contrib/echest.service` (README "Daily use"); compositor-restart
   reconnect covered by stress test (fake socket drop + re-accept).
 - Human-usability pass (from blind-diagnosis exercise): `timeline` gains
   `--since`/`--until` (elapsed seconds, decimals allowed), `--metric`, and
@@ -97,7 +102,7 @@ First working prototype (Phases 0–5 of ROADMAP.md, Phase 6/7 items closed — 
 - Machine-readable output (Phase 6): `status --json`, `timeline --json`.
   `report` intentionally stays human-readable prose.
 - Packaging (Phase 7): `scripts/package.sh` builds a reproducible tarball
-  `dist/blackbox-0.1.0-x86_64-linux.tar.gz` with `.sha256`. `cargo install --path .`
+  `dist/echest-0.1.0-x86_64-linux.tar.gz` with `.sha256`. `cargo install --path .`
   also works.
 - Tests: unit parsers (proc-stat comm edge cases, title stripping, JSON escaping),
   integration (record/query/prune, SIGKILL recovery), stress (20k-event burst

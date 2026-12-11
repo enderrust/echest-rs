@@ -1,4 +1,4 @@
-//! BlackBox prototype: local-first Linux incident recorder.
+//! Echest prototype: local-first Linux incident recorder.
 //! Std-only collectors + one blocking Hyprland reader thread + SQLite.
 //! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
 
@@ -344,7 +344,7 @@ fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropp
 fn default_db() -> PathBuf {
     let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
-    base.join("blackbox").join("blackbox.db")
+    base.join("echest").join("echest.db")
 }
 fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -679,7 +679,7 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     let session = latest_session(&conn, session)?;
     if session == 0 { println!("no sessions"); return Ok(()); }
     let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    println!("# BlackBox report\nsession={session}\nstart={}\nend={}",
+    println!("# Echest report\nsession={session}\nstart={}\nend={}",
         fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted (gap after last sample)".into()));
     println!("\n## Collector health (per metric: samples, unavailable rows)");
     let mut st = conn.prepare("SELECT metric,COUNT(*),SUM(CASE WHEN quality!='ok' THEN 1 ELSE 0 END) FROM metrics WHERE session_id=?1 GROUP BY metric ORDER BY metric")?;
@@ -799,7 +799,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     install_signals();
     let conn = open_db_readonly(path)?;
     while !STOP.load(Ordering::SeqCst) {
-        let mut out = format!("\x1b[2J\x1b[HBlackBox watch — {} (Ctrl-C to exit)\n", fmt_time(now_ns()));
+        let mut out = format!("\x1b[2J\x1b[HEchest watch — {} (Ctrl-C to exit)\n", fmt_time(now_ns()));
         let session = latest_session(&conn, None)?;
         if session == 0 {
             out += "no sessions recorded yet\n";
@@ -889,7 +889,7 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
+const USAGE: &str = "echest <record|status|timeline|report|prune|watch|tui> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 fn print_usage(to_stderr: bool) {
     if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
 }
