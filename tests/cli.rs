@@ -190,6 +190,39 @@ fn watch_renders_summary() {
 }
 
 #[test]
+fn help_everywhere_and_unknown_flags_rejected() {
+    // --help after a subcommand: usage on stdout, exit 0, no recording, no DB created.
+    let db = tmp("help-never-created");
+    for args in [
+        vec!["record", "--help", "--db", &db],
+        vec!["timeline", "-h"],
+        vec!["--help"],
+        vec!["help"],
+    ] {
+        let out = Command::new(bin()).args(&args).output().unwrap();
+        assert!(out.status.success(), "{args:?} -> {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("record  [--db"), "{args:?}");
+    }
+    assert!(!std::path::Path::new(&db).exists(), "record --help must not start recording");
+    // Unknown flag / typo / stray positional: usage error exit 2, nothing runs.
+    for args in [
+        vec!["record", "--second", "5", "--db", &db],
+        vec!["record", "--bogus"],
+        vec!["status", "--bogus"],
+        vec!["report", "positional"],
+        vec!["prune", "--keep-sessions=1", "--json"],
+    ] {
+        let out = Command::new(bin()).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?} should be a usage error");
+    }
+    assert!(!std::path::Path::new(&db).exists(), "rejected invocations must not create the DB");
+    // --flag=value form works.
+    let out = Command::new(bin()).args(["record", &format!("--db={db}"), "--seconds=1"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::path::Path::new(&db).exists());
+}
+
+#[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
     let mut child = Command::new(bin())
