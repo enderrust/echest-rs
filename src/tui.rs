@@ -452,16 +452,17 @@ fn palette_filtered<'a>(query: &str, cmds: &'a [(&'static str, &'static str)]) -
 }
 
 // ---------- app state ----------
-struct Loaded { session: i64, session_open: bool, summary: Summary, rows: Vec<TimelineRow>, truncated: bool }
+struct Loaded { session: i64, session_open: bool, summary: Summary, rows: Vec<TimelineRow>, truncated: bool, sev_maps: SeverityMaps }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
     let session = latest_session(conn, session_want)?;
-    if session == 0 { return Ok(Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), truncated: false }); }
+    if session == 0 { return Ok(Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), truncated: false, sev_maps: SeverityMaps::default() }); }
     let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).ok().flatten().is_none();
     let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
     let summary = summarize(&summary_rows);
+    let sev_maps = severity_maps(&summary_rows); // cached: rebuild per frame would cap animation fps
     let rows = load_timeline(conn, session, 50_000, filter)?;
     let truncated = rows.len() >= 50_000;
-    Ok(Loaded { session, session_open, summary, rows, truncated })
+    Ok(Loaded { session, session_open, summary, rows, truncated, sev_maps })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -1121,8 +1122,7 @@ fn tier_label(sev: f64) -> &'static str {
 }
 fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let theme = *app.theme();
-    if app.globe_auto { app.globe_yaw += 0.05; }
-    let pitch = app.globe_pitch + (app.frame_count as f64 * 0.02).sin() * 0.25;
+    let pitch = app.globe_pitch + (app.frame_count as f64 * 0.006).sin() * 0.25;
     let legend_h = 6usize;
     let canvas_h = h.saturating_sub(legend_h).max(1);
     let canvas_w = w;
@@ -1131,40 +1131,60 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let radius = globe_radius(canvas_w, sub_h, app.globe_zoom);
     let cx = (canvas_w as f64) / 2.0;
     let cy = (sub_h as f64) / 2.0;
-    let maps = severity_maps(&app.loaded.rows);
+    let maps = &app.loaded.sev_maps;
     // Subcell grid of RGB colors; None = empty space.
     let mut grid: Vec<Vec<Option<(u8, u8, u8)>>> = vec![vec![None; canvas_w]; sub_h];
     let light = (-0.45f64, 0.65f64, 0.62f64);
     let llen = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
     let light = (light.0 / llen, light.1 / llen, light.2 / llen);
     let dark = (5u8, 5u8, 15u8);
+    // 2x2 supersampling per subcell: edge/coastline coverage blends, so the
+    // silhouette and shores move smoothly instead of popping cell by cell.
+    let surface_color = |ln: f64, lo: f64, nx: f64, ny: f64, z: f64| -> (u8, u8, u8) {
+        let lambert = (nx * light.0 + ny * light.1 + z * light.2).clamp(-1.0, 1.0);
+        let shade = (0.18 + 0.82 * ((lambert + 0.4) / 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let land_mix = ((continent(ln, lo) - 0.02) / 0.2).clamp(0.0, 1.0);
+        let land_mix = land_mix * land_mix * (3.0 - 2.0 * land_mix); // smoothstep
+        let base = lerp(theme.accent2, theme.accent, land_mix);
+        lerp(dark, base, 0.25 + 0.75 * shade)
+    };
     for (sy2, grow) in grid.iter_mut().enumerate() {
         for (sx, cell) in grow.iter_mut().enumerate() {
-            let nx = (sx as f64 - cx) / radius;
-            let ny = (cy - sy2 as f64) / radius;
-            let r2 = nx * nx + ny * ny;
-            if r2 > 1.0 {
-                // Atmosphere rim + sparse stars.
+            let mut acc: Option<(i32, i32, i32, u32)> = None; // r,g,b,count inside disc
+            for dy in [-0.25f64, 0.25] {
+                for dx in [-0.25f64, 0.25] {
+                    let nx = (sx as f64 + dx - cx) / radius;
+                    let ny = (cy - (sy2 as f64 + dy)) / radius;
+                    let r2 = nx * nx + ny * ny;
+                    if r2 > 1.0 { continue; }
+                    let z = (1.0 - r2).sqrt();
+                    let y0 = ny * pitch.cos() + z * pitch.sin();
+                    let z0 = -ny * pitch.sin() + z * pitch.cos();
+                    let lat = y0.clamp(-1.0, 1.0).asin();
+                    let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
+                    let c = surface_color(lat, lon, nx, ny, z);
+                    let a = acc.get_or_insert((0, 0, 0, 0));
+                    a.0 += c.0 as i32; a.1 += c.1 as i32; a.2 += c.2 as i32; a.3 += 1;
+                }
+            }
+            if let Some((r, g, b, n)) = acc {
+                let q = |v: i32| (((v / n as i32) + 4) / 8 * 8).min(255) as u8;
+                let avg = (q(r), q(g), q(b));
+                // Partial coverage (silhouette edge): blend toward background.
+                let cov = n as f64 / 4.0;
+                *cell = Some(if cov >= 0.99 { avg } else { lerp(dark, avg, 0.3 + 0.7 * cov) });
+            } else {
+                // Outside disc: atmosphere rim (by centre sample) + sparse stars.
+                let nx = (sx as f64 - cx) / radius;
+                let ny = (cy - sy2 as f64) / radius;
+                let r2 = nx * nx + ny * ny;
                 if r2 <= 1.12 {
                     let f = ((r2 - 1.0) / 0.12).clamp(0.0, 1.0);
                     *cell = Some(lerp(theme.accent, dark, 0.35 + f * 0.55));
                 } else if (sx * 73 + sy2 * 149) % 97 == 0 {
                     *cell = Some((120, 120, 160));
                 }
-                continue;
             }
-            let z = (1.0 - r2).sqrt();
-            // Inverse pitch rotation back to sphere lat/lon.
-            let y0 = ny * pitch.cos() + z * pitch.sin();
-            let z0 = -ny * pitch.sin() + z * pitch.cos();
-            let lat = y0.clamp(-1.0, 1.0).asin();
-            let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
-            let lambert = (nx * light.0 + ny * light.1 + z * light.2).clamp(-1.0, 1.0);
-            let shade = (0.18 + 0.82 * ((lambert + 0.4) / 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let land = continent(lat, lon) > 0.12;
-            let base = if land { theme.accent } else { theme.accent2 };
-            let dimmed = lerp(dark, base, 0.25 + 0.75 * shade);
-            *cell = Some(dimmed);
         }
     }
     // Severity-scaled markers: disc radius by severity tier.
@@ -1173,7 +1193,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let stride = (app.loaded.rows.len() / 240).max(1);
     for (idx, row) in app.loaded.rows.iter().enumerate() {
         if idx % stride != 0 { continue; }
-        let sev = severity_at(&maps, row);
+        let sev = severity_at(maps, row);
         let (latd, lond) = marker_latlon(row, dur, idx);
         let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
         if z <= 0.1 { continue; }
@@ -1188,10 +1208,16 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
         let rad = marker_radius(sev);
         for dy in -rad..=rad {
             for dx in -rad..=rad {
-                if dx * dx + dy * dy > rad * rad + if rad == 1 { 1 } else { 0 } { continue; }
+                let d2 = dx * dx + dy * dy;
+                if d2 > (rad + 1) * (rad + 1) { continue; }
                 let (px, py) = (mcx + dx, mcy + dy);
                 if px >= 0 && py >= 0 && (px as usize) < canvas_w && (py as usize) < sub_h {
-                    grid[py as usize][px as usize] = Some(mcolor);
+                    let cell = &mut grid[py as usize][px as usize];
+                    if d2 <= rad * rad + if rad == 1 { 1 } else { 0 } {
+                        *cell = Some(mcolor);
+                    } else if let Some(old) = *cell {
+                        *cell = Some(lerp(old, mcolor, 0.5)); // feathered halo ring
+                    }
                 }
             }
         }
@@ -1238,7 +1264,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     while lines.len() < h { lines.push(" ".repeat(w)); }
     lines
 }
-fn render(app: &mut App, width: usize, height: usize) -> String {
+fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
     app.frame_count += 1;
     let theme = *app.theme();
     let live = app.loaded.session_open;
@@ -1320,16 +1346,31 @@ fn render(app: &mut App, width: usize, height: usize) -> String {
     while lines.len() < height.max(1) {
         lines.insert(lines.len() - 1, String::new());
     }
-    let mut frame = String::from("\x1b[H");
-    for (i, l) in lines.iter().take(height.max(1)).enumerate() {
-        // Raw mode disables ONLCR: \n alone does not return the carriage, so
-        // lines would staircase right and clip. Always use \r\n in raw mode.
-        if i > 0 { frame.push_str("\r\n"); }
-        frame.push_str(l);
-        frame.push_str("\x1b[K");
+    lines.truncate(height.max(1));
+    lines
+}
+/// Emit only changed lines (cursor-addressed), full redraw on size change.
+/// This is what makes 30fps animation cheap instead of flicker + flood.
+fn diff_frame(prev: &mut Vec<String>, lines: &[String]) -> String {
+    let mut out = String::new();
+    if prev.len() != lines.len() {
+        out.push_str("\x1b[H");
+        for (i, l) in lines.iter().enumerate() {
+            // Raw mode disables ONLCR: \n alone does not return the carriage.
+            if i > 0 { out.push_str("\r\n"); }
+            out.push_str(l);
+            out.push_str("\x1b[K");
+        }
+        out.push_str("\x1b[J");
+    } else {
+        for (i, l) in lines.iter().enumerate() {
+            if prev[i] != *l {
+                out.push_str(&format!("\x1b[{};1H{l}\x1b[K", i + 1));
+            }
+        }
     }
-    frame.push_str("\x1b[J");
-    frame
+    *prev = lines.to_vec();
+    out
 }
 
 pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
@@ -1341,6 +1382,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
     let mut stdin = std::io::stdin();
     let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
+    let mut prev_lines: Vec<String> = Vec::new();
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
         let (w, h) = term_size();
@@ -1356,15 +1398,27 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             }
             continue;
         }
-        if last_render.elapsed() >= Duration::from_millis(200) {
-            let frame = render(&mut app, w, h);
-            let mut so = std::io::stdout();
-            let _ = write!(so, "{frame}");
-            let _ = so.flush();
+        let frame_interval = if app.globe_open && app.globe_auto { Duration::from_millis(33) } else { Duration::from_millis(200) };
+        if last_render.elapsed() >= frame_interval {
+            if app.globe_open && app.globe_auto {
+                app.globe_yaw += last_render.elapsed().as_secs_f64() * 0.25; // ~14 deg/s, time-based
+            }
+            let lines = build_lines(&mut app, w, h);
+            let frame = diff_frame(&mut prev_lines, &lines);
+            if !frame.is_empty() {
+                let mut so = std::io::stdout();
+                let _ = write!(so, "{frame}");
+                let _ = so.flush();
+            }
             last_render = Instant::now();
         }
         let mut quit = false;
-        if poll_readable(100) {
+        let poll_ms = if app.globe_open && app.globe_auto {
+            // Sleep only until the next frame is due: keeps the animation
+            // cadence honest instead of quantizing to poll timeouts.
+            frame_interval.checked_sub(last_render.elapsed()).map(|d| d.as_millis() as i32).unwrap_or(0).clamp(1, 33)
+        } else { 100 };
+        if poll_readable(poll_ms) {
             let mut buf = [0u8; 4096];
             match stdin.read(&mut buf) {
                 Ok(0) => break, // EOF (pty closed)
@@ -1444,7 +1498,7 @@ mod tests {
             mrow(1, "mem.available_bytes", 99.0),
             mrow(2, "cpu.user_ticks", 5.0),
         ];
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, truncated: false };
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, truncated: false, sev_maps: SeverityMaps::default() };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
@@ -1543,6 +1597,19 @@ mod tests {
         assert_eq!(tier_label(0.9), "CRITICAL");
         assert_eq!(tier_label(0.5), "MEDIUM");
         assert_eq!(tier_label(0.1), "normal");
+    }
+    #[test]
+    fn diff_frame_only_changed_lines() {
+        let mut prev: Vec<String> = Vec::new();
+        let lines = vec!["aaa".to_string(), "bbb".to_string()];
+        let f1 = diff_frame(&mut prev, &lines);
+        assert!(f1.contains("aaa") && f1.contains("bbb"));
+        let f2 = diff_frame(&mut prev, &lines);
+        assert!(f2.is_empty(), "identical frame must emit nothing: {f2:?}");
+        let lines2 = vec!["aaa".to_string(), "ccc".to_string()];
+        let f3 = diff_frame(&mut prev, &lines2);
+        assert!(f3.contains("ccc") && !f3.contains("aaa"), "{f3:?}");
+        assert!(f3.contains("\x1b[2;1H"), "changed line addressed directly: {f3:?}");
     }
     #[test]
     fn mem_min_tracks_later_dip() {
