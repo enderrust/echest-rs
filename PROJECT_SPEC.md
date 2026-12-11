@@ -2,9 +2,9 @@
 
 ## Purpose
 
-BlackBox is a lightweight, local-first Linux observability recorder. It captures selected system metrics and event notifications into a bounded local history so users can reconstruct the lead-up to performance problems, application failures, and desktop incidents. The core product is historical investigation, not a continuously animated dashboard.
+Echest is a lightweight, local-first Linux observability recorder. It captures selected system metrics and event notifications into a bounded local history so users can reconstruct the lead-up to performance problems, application failures, and desktop incidents. The core product is historical investigation, not a continuously animated dashboard.
 
-BlackBox records observations. It may identify suspicious timing or correlations, but must not present correlation as proven causation.
+Echest records observations. It may identify suspicious timing or correlations, but must not present correlation as proven causation.
 
 ## Initial environment
 

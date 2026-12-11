@@ -26,7 +26,7 @@ $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/
 - `.socket.sock`: request/command socket.
 - `.socket2.sock`: event stream.
 
-The event stream sends newline-delimited records in the form `EVENT>>DATA\n`. The command socket has a synchronous connection-handling caveat: an unclosed connection can stall Hyprland until its timeout. BlackBox should not keep command connections open.
+The event stream sends newline-delimited records in the form `EVENT>>DATA\n`. The command socket has a synchronous connection-handling caveat: an unclosed connection can stall Hyprland until its timeout. Echest should not keep command connections open.
 
 **Design implications**
 - Connect directly to `.socket2.sock` for the event stream.

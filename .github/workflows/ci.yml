@@ -4,7 +4,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # fetch-depth: 0 avoids actions/checkout's fetch-by-SHA path, which
+      # failed on every run for this repo ("couldn't find remote ref <sha>").
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo build --release

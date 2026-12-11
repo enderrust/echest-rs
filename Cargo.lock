@@ -22,14 +22,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "blackbox"
-version = "0.1.1"
-dependencies = [
- "libc",
- "rusqlite",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -50,6 +42,14 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "echest"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "rusqlite",
+]
 
 [[package]]
 name = "fallible-iterator"
