@@ -887,15 +887,48 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-fn print_usage() {
-    eprintln!("blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]");
+const USAGE: &str = "blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]";
+fn print_usage(to_stderr: bool) {
+    if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
 }
 fn usage() -> ! {
-    print_usage();
+    print_usage(true);
     std::process::exit(2)
 }
+const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind"];
+/// Reject unknown flags and stray positionals instead of silently ignoring
+/// them (a `--second 5` typo must not start an indefinite recording).
+/// Supports --flag=value as well as --flag value.
+fn validate_args(args: &[String], allowed: &[&str]) {
+    let mut i = 2;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix("--") {
+            let (name, inline) = match rest.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (rest, None),
+            };
+            if !allowed.contains(&name) { usage(); }
+            if inline.is_some() && !VALUE_FLAGS.contains(&name) { usage(); } // boolean flags take no value
+            if VALUE_FLAGS.contains(&name) && inline.is_none() {
+                if i + 1 >= args.len() { usage(); }
+                i += 2;
+                continue;
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            usage(); // unknown short flag (--help/-h handled before dispatch)
+        } else {
+            usage(); // stray positional argument
+        }
+        i += 1;
+    }
+}
 fn opt(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+    let eq = format!("{name}=");
+    for w in args.windows(2) {
+        if w[0] == name { return Some(w[1].clone()); }
+    }
+    args.iter().find_map(|a| a.strip_prefix(&eq).map(|v| v.to_string()))
 }
 fn opt_parsed<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     opt(args, name).map(|s| s.parse().ok().unwrap_or_else(|| usage()))
@@ -919,23 +952,25 @@ fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
-    if matches!(args[1].as_str(), "--help" | "-h" | "help") {
-        print_usage();
+    // --help/-h anywhere (incl. after a subcommand) shows usage; `help` works as first arg too.
+    if args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print_usage(false);
         return;
     }
     let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
     let session = opt_parsed(&args, "--session");
     let res = match args[1].as_str() {
-        "record" => cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args)),
-        "status" => cmd_status(&db, args.iter().any(|a| a == "--json")),
+        "record" => { validate_args(&args, &["db", "seconds", "keep-sessions"]); cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args)) }
+        "status" => { validate_args(&args, &["db", "json"]); cmd_status(&db, args.iter().any(|a| a == "--json")) }
         "timeline" => {
+            validate_args(&args, &["db", "session", "limit", "json", "since", "until", "metric", "kind"]);
             let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage() } else { (s * 1e9) as i64 });
             let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
             cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
         }
-        "report" => cmd_report(&db, session),
-        "prune" => cmd_prune(&db, required_keep_sessions(&args)),
-        "watch" => cmd_watch(&db),
+        "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
+        "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
+        "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
         _ => usage(),
     };
     if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }
