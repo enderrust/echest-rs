@@ -404,14 +404,29 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>) -> Result<(), Box<dyn std:
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok((kind, payload, _)) => {
                 let mut rows = vec![ev(&kind, "hyprland", payload)];
+                // Batch whatever else is already queued: one fsync per burst, not per event.
+                loop {
+                    match rx.try_recv() {
+                        Ok((k, p, _)) => rows.push(ev(&k, "hyprland", p)),
+                        Err(_) => break,
+                    }
+                }
                 rows.extend(collect_if_due(&mut sched, &mut state));
                 if let Ok(n) = insert_batch(&mut conn, session, origin, &rows) { inserted += n as u64; }
             }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
         }
     }
+    // Drain whatever the reader thread already queued so shutdown loss stays counted, not silent.
+    let mut tail: Vec<Obs> = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok((kind, payload, _)) => tail.push(ev(&kind, "hyprland", payload)),
+            Err(_) => break,
+        }
+    }
     let total_dropped = dropped.load(Ordering::Relaxed);
-    let mut tail = vec![ev("recorder_stopped", "core", format!("inserted={inserted} dropped_events={total_dropped}"))];
+    tail.push(ev("recorder_stopped", "core", format!("inserted={inserted} dropped_events={total_dropped}")));
     tail.extend(collect_if_due(&mut sched, &mut state));
     let _ = insert_batch(&mut conn, session, origin, &tail);
     conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
@@ -429,23 +444,52 @@ fn collect_if_due(sched: &mut [(&str, Duration, Instant)], state: &mut CollectSt
 }
 
 // ---------- query / report / status / prune ----------
-fn cmd_status(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn json_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db(path)?;
     let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    println!("db={} integrity_check={integ}", path.display());
-    let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
-    for r in rows {
-        let (id, started, ended, dropped, inserted) = r?;
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM metrics WHERE session_id=?1", params![id], |x| x.get(0))?;
-        let e: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE session_id=?1", params![id], |x| x.get(0))?;
-        println!("session={id} start={} end={} metrics={n} events={e} inserted={inserted} dropped_events={dropped}",
-            fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted".into()));
+    let mut sessions: Vec<(i64, i64, Option<i64>, i64, i64, i64, i64)> = Vec::new();
+    {
+        let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
+        for r in rows {
+            let (id, started, ended, dropped, inserted) = r?;
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM metrics WHERE session_id=?1", params![id], |x| x.get(0))?;
+            let e: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE session_id=?1", params![id], |x| x.get(0))?;
+            sessions.push((id, started, ended, dropped, inserted, n, e));
+        }
+    }
+    if json {
+        let items: Vec<String> = sessions.iter().map(|(id, started, ended, dropped, inserted, n, e)| {
+            format!("{{\"id\":{id},\"started_at_unix_ns\":{started},\"ended_at_unix_ns\":{},\"metrics\":{n},\"events\":{e},\"inserted_samples\":{inserted},\"dropped_events\":{dropped}}}",
+                ended.map(|v| v.to_string()).unwrap_or_else(|| "null".into()))
+        }).collect();
+        println!("{{\"db\":\"{}\",\"integrity_check\":\"{}\",\"sessions\":[{}]}}", json_escape(&path.display().to_string()), json_escape(&integ), items.join(","));
+    } else {
+        println!("db={} integrity_check={integ}", path.display());
+        for (id, started, ended, dropped, inserted, n, e) in &sessions {
+            println!("session={id} start={} end={} metrics={n} events={e} inserted={inserted} dropped_events={dropped}",
+                fmt_time(*started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted".into()));
+        }
     }
     Ok(())
 }
 #[derive(Default)]
-struct TimelineRow { elapsed: i64, wall: i64, text: String }
+struct TimelineRow {
+    elapsed: i64, wall: i64, is_metric: bool, name: String,
+    value: Option<f64>, quality: String, labels: String, source: String, payload: String, text: String,
+}
 fn load_timeline(conn: &Connection, session: i64) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels FROM metrics WHERE session_id=?1 ORDER BY elapsed_ns")?;
@@ -453,24 +497,43 @@ fn load_timeline(conn: &Connection, session: i64) -> Result<Vec<TimelineRow>, Bo
     for r in rows {
         let (el, wall, metric, v, q, labels) = r?;
         let val = v.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
-        out.push(TimelineRow { elapsed: el, wall, text: format!("METRIC {metric}={val} q={q} {labels}") });
+        out.push(TimelineRow { elapsed: el, wall, is_metric: true, text: format!("METRIC {metric}={val} q={q} {labels}"), name: metric, value: v, quality: q, labels, ..Default::default() });
     }
     drop(st);
     let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     for r in rows {
         let (el, wall, kind, src, payload) = r?;
-        out.push(TimelineRow { elapsed: el, wall, text: format!("EVENT {kind} src={src} {payload}") });
+        out.push(TimelineRow { elapsed: el, wall, is_metric: false, text: format!("EVENT {kind} src={src} {payload}"), name: kind, source: src, payload, ..Default::default() });
     }
     out.sort_by_key(|r| r.elapsed);
     Ok(out)
 }
-fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db(path)?;
     let session = latest_session(&conn, session)?;
-    if session == 0 { println!("no sessions"); return Ok(()); }
-    for r in load_timeline(&conn, session)?.iter().take(limit) {
-        println!("+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), r.text);
+    if session == 0 {
+        println!("{}", if json { "[]" } else { "no sessions" });
+        return Ok(());
+    }
+    let rows = load_timeline(&conn, session)?;
+    if json {
+        // Machine-readable output (Phase 6): timeline only; `report` stays human-readable prose.
+        let items: Vec<String> = rows.iter().take(limit).map(|r| {
+            if r.is_metric {
+                let v = r.value.map(|x| format!("{x}")).unwrap_or_else(|| "null".into());
+                format!("{{\"elapsed_ns\":{},\"wall_unix_ns\":{},\"type\":\"metric\",\"metric\":\"{}\",\"value\":{v},\"quality\":\"{}\",\"labels\":\"{}\"}}",
+                    r.elapsed, r.wall, json_escape(&r.name), json_escape(&r.quality), json_escape(&r.labels))
+            } else {
+                format!("{{\"elapsed_ns\":{},\"wall_unix_ns\":{},\"type\":\"event\",\"kind\":\"{}\",\"source\":\"{}\",\"payload\":\"{}\"}}",
+                    r.elapsed, r.wall, json_escape(&r.name), json_escape(&r.source), json_escape(&r.payload))
+            }
+        }).collect();
+        println!("[{}]", items.join(","));
+    } else {
+        for r in rows.iter().take(limit) {
+            println!("+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), r.text);
+        }
     }
     Ok(())
 }
@@ -552,7 +615,7 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
 fn usage() -> ! {
-    eprintln!("blackbox <record|status|timeline|report|prune> [options]\n  record  [--db PATH] [--seconds N]\n  status  [--db PATH]\n  timeline [--db PATH] [--session ID] [--limit N]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N");
+    eprintln!("blackbox <record|status|timeline|report|prune> [options]\n  record  [--db PATH] [--seconds N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N");
     std::process::exit(2)
 }
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -566,8 +629,8 @@ fn main() {
     let session = opt(&args, "--session").and_then(|s| s.parse().ok());
     let res = match args[1].as_str() {
         "record" => cmd_record(db, opt(&args, "--seconds").and_then(|s| s.parse().ok())),
-        "status" => cmd_status(&db),
-        "timeline" => cmd_timeline(&db, session, opt(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(200)),
+        "status" => cmd_status(&db, args.iter().any(|a| a == "--json")),
+        "timeline" => cmd_timeline(&db, session, opt(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(200), args.iter().any(|a| a == "--json")),
         "report" => cmd_report(&db, session),
         "prune" => cmd_prune(&db, opt(&args, "--keep-sessions").and_then(|s| s.parse().ok()).unwrap_or(0)),
         _ => usage(),
@@ -618,6 +681,11 @@ mod tests {
         let n = parse_netdev("Inter-|   Receive        |  Transmit\n  eth0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n");
         assert_eq!(n.len(), 2);
         assert_eq!(fmt_time(0), "1970-01-01 00:00:00Z");
+    }
+    #[test]
+    fn json_escape_covers_quotes_and_controls() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(json_escape("plain"), "plain");
     }
     #[test]
     fn meminfo_bytes() {

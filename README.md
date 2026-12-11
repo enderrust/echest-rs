@@ -14,11 +14,12 @@ BlackBox is an observability and diagnostic tool, not a replacement for a live s
 
 ## Project status
 
-**Working prototype (Phase 0–5 of the roadmap).** The recorder, collectors, Hyprland
+**Working prototype (Phases 0–7 of the roadmap).** The recorder, collectors, Hyprland
 integration, SQLite persistence, and CLI query/report path are implemented and tested
-(`cargo test`). Phase 6 (interface refinement) is partially done — CLI only, no TUI.
-Phase 7 (hardening) is partially done — recovery/privacy/perf tests pass on the
-development machine; packaging beyond `cargo build` is not yet done.
+(`cargo test`, incl. stress tests). Phase 6 closed: machine-readable `--json` output
+added; TUI evaluated and deferred with rationale (CHANGELOG.md). Phase 7 closed:
+burst/churn/storage-failure tests, reproducible tarball packaging
+(`scripts/package.sh`), CHANGELOG/release notes.
 
 ## Usage
 
@@ -30,7 +31,19 @@ cargo build --release
 ./target/release/blackbox timeline --db /tmp/bb.db --limit 50
 ./target/release/blackbox report   --db /tmp/bb.db   # derived busy%, top processes, events, gaps
 ./target/release/blackbox prune    --db /tmp/bb.db --keep-sessions 3
+./target/release/blackbox timeline --db /tmp/bb.db --json   # machine-readable output
+./target/release/blackbox status   --db /tmp/bb.db --json
 ```
+
+## Packaging
+
+```sh
+cargo install --path .          # or:
+./scripts/package.sh            # reproducible dist/blackbox-0.1.0-x86_64-linux.tar.gz + .sha256
+```
+
+Release notes: [CHANGELOG.md](CHANGELOG.md). Interface decision (CLI now, TUI
+evaluated and deferred): see CHANGELOG "Phase 6 interface decision".
 
 ## Principles
 

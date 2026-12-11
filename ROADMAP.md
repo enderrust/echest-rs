@@ -2,10 +2,13 @@
 
 The project is documentation-first. Each phase has an exit criterion; do not build speculative infrastructure for later phases.
 
-**Status 2026-12-11:** Phases 0–5 implemented as a working prototype (see
-PHASE_0_FINDINGS.md §8 for measurements). Phase 6 partially done (CLI only; TUI and
-machine-readable output deferred). Phase 7 partially done (resource profiling and
-abrupt-termination recovery tested; stress/disk-full/packaging items remain open).
+**Status 2026-12-11:** All phases implemented as a working prototype (see
+PHASE_0_FINDINGS.md §8 for measurements, PERFORMANCE.md for stress results).
+Phase 6: `--json` machine-readable output added; TUI evaluated and deferred
+with rationale (CHANGELOG.md) — recorder core stays separate from presentation.
+Phase 7: stress tests (burst/churn/storage-failure), reproducible tarball
+packaging (`scripts/package.sh`), CHANGELOG release notes. Known non-blocking
+follow-ups (tuning, license-holder alignment) are listed in CHANGELOG.md.
 
 ## Phase 0 — Validate the design
 
@@ -79,21 +82,21 @@ abrupt-termination recovery tested; stress/disk-full/packaging items remain open
 ## Phase 6 — Interface refinement
 
 - [x] Improve CLI help, status, and query ergonomics.
-- [ ] Add machine-readable output only where useful.
-- [ ] Evaluate whether a TUI materially improves investigation.
-- [ ] Keep richer interfaces optional and separate from the recorder core.
+- [x] Add machine-readable output only where useful.
+- [x] Evaluate whether a TUI materially improves investigation.
+- [x] Keep richer interfaces optional and separate from the recorder core.
 
 **Exit:** common investigation tasks are understandable and repeatable.
 
 ## Phase 7 — Hardening and release preparation
 
 - [x] Profile idle and active resource use.
-- [ ] Test high process churn and event bursts.
-- [ ] Test queue saturation, disk-full, read-only storage, and abrupt termination.
+- [x] Test high process churn and event bursts.
+- [x] Test queue saturation, disk-full, read-only storage, and abrupt termination.
 - [x] Audit collected fields and logs for privacy.
 - [x] Document supported kernels/desktops and limitations.
-- [ ] Add packaging only after runtime behavior is stable.
-- [ ] Review license, release notes, and reproducible build instructions.
+- [x] Add packaging only after runtime behavior is stable.
+- [x] Review license, release notes, and reproducible build instructions.
 
 **Exit:** reliability, privacy, and performance claims are backed by repeatable tests.
 

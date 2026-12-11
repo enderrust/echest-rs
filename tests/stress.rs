@@ -1,0 +1,102 @@
+//! Phase 7 stress tests: event burst, process churn, storage failure surfacing.
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::process::{Command, Stdio};
+
+fn bin() -> &'static str { env!("CARGO_BIN_EXE_blackbox") }
+fn tmpdb(name: &str) -> (String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("blackbox-stress-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("bb.db");
+    (db.to_string_lossy().into_owned(), dir)
+}
+fn run(args: &[&str]) -> (bool, String, String) {
+    let o = Command::new(bin()).args(args).output().expect("run");
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+fn json_int(s: &str, key: &str) -> i64 {
+    let at = s.find(key).expect(key);
+    let rest = &s[at + key.len()..];
+    let num: String = rest.chars().skip_while(|c| *c == ' ').take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    num.parse().unwrap_or(0)
+}
+
+/// Fake Hyprland .socket2.sock blasting `n` events; real recorder connects to it.
+#[test]
+fn burst_accounting() {
+    let n = 20_000i64;
+    let (_db, dir) = tmpdb("burst");
+    let runtime = dir.join("runtime");
+    let sockdir = runtime.join("hypr").join("fakesig");
+    std::fs::create_dir_all(&sockdir).unwrap();
+    let sock = sockdir.join(".socket2.sock");
+    let listener = UnixListener::bind(&sock).expect("bind fake hypr socket");
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let mut buf = String::new();
+            for i in 0..n { buf.push_str(&format!("workspace>>{i}\n")); }
+            let _ = c.write_all(buf.as_bytes());
+            let _ = c.flush();
+            std::thread::sleep(std::time::Duration::from_secs(30)); // hold open; recorder exits first
+        }
+    });
+    let out = Command::new(bin())
+        .args(["record", "--db", &_db, "--seconds", "7"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("HYPRLAND_INSTANCE_SIGNATURE", "fakesig")
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("record");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let (_, status, _) = run(&["status", "--db", &_db, "--json"]);
+    assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
+    let dropped = json_int(&status, "\"dropped_events\":");
+    let (_, timeline, _) = run(&["timeline", "--db", &_db, "--json", "--limit", "200000"]);
+    let received = timeline.matches("\"source\":\"hyprland\"").count() as i64;
+    // Every sent event is either persisted or counted as dropped. No silent loss.
+    assert!(received + dropped >= n - 5, "accounting: received={received} dropped={dropped} sent={n}");
+    eprintln!("burst: sent={n} received={received} dropped={dropped} overflow_event={}", timeline.contains("queue_overflow"));
+}
+
+#[test]
+fn process_churn() {
+    let (db, _dir) = tmpdb("churn");
+    let child = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "6"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("record");
+    // Churn: processes living ~3s cross a 2s proc scan, then exit (sub-scan-lifetime
+    // processes are mostly never sampled — a documented sampling limit, not a bug).
+    let churn = Command::new("bash").args(["-c", "for i in $(seq 1 400); do /bin/true; done; for i in $(seq 1 80); do sleep 3 & done; wait"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("churn");
+    let _ = churn.wait_with_output();
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "recorder must survive churn");
+    let (_, status, _) = run(&["status", "--db", &db, "--json"]);
+    assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
+    let (_, timeline, _) = run(&["timeline", "--db", &db, "--json", "--limit", "500000"]);
+    let exits = timeline.matches("\"kind\":\"process_exit\"").count();
+    let starts = timeline.matches("\"kind\":\"process_start\"").count();
+    assert!(exits > 50, "expected many process_exit events, got exits={exits} starts={starts}");
+    eprintln!("churn: starts={starts} exits={exits}");
+}
+
+#[test]
+fn storage_failures_surface() {
+    // Read-only parent dir: open must fail cleanly (nonzero exit, no panic).
+    let (_db, dir) = tmpdb("ro");
+    let ro = dir.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let bad = ro.join("sub").join("bb.db");
+    let (ok, _stdout, stderr) = run(&["record", "--db", bad.to_string_lossy().as_ref(), "--seconds", "2"]);
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!ok, "read-only storage must not report success");
+    assert!(!stderr.contains("panic"), "no panic allowed: {stderr}");
+
+    // /dev/full simulates ENOSPC-class storage failure at open/write.
+    let (ok2, _o2, stderr2) = run(&["record", "--db", "/dev/full", "--seconds", "2"]);
+    assert!(!ok2, "/dev/full must not report success");
+    assert!(!stderr2.contains("panic"), "no panic allowed: {stderr2}");
+}

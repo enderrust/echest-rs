@@ -27,6 +27,21 @@ fn record_query_report_prune() {
     assert!(String::from_utf8_lossy(&prune.stdout).contains("pruned 1"), "prune");
 }
 #[test]
+fn json_output_is_valid_shape() {
+    let db = tmp("json");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("run");
+    assert!(out.status.success());
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "50"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert!(s.starts_with("[{\"elapsed_ns\":"), "timeline json: {s}");
+    assert!(s.contains("\"type\":\"metric\""), "{s}");
+    assert!(s.trim_end().ends_with(']'), "{s}");
+    let st = Command::new(bin()).args(["status", "--db", &db, "--json"]).output().unwrap();
+    let s = String::from_utf8_lossy(&st.stdout);
+    assert!(s.contains("\"integrity_check\":\"ok\""), "{s}");
+    assert!(s.contains("\"sessions\":[{"), "{s}");
+}
+#[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
     let mut child = Command::new(bin())
