@@ -979,22 +979,6 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     }
     out
 }
-fn globe_points() -> &'static Vec<(f64, f64)> {
-    static PTS: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
-    PTS.get_or_init(|| {
-        let mut v = Vec::new();
-        let mut lat = -80.0f64;
-        while lat <= 80.0 {
-            let mut lon = 0.0f64;
-            while lon < 360.0 {
-                v.push((lat.to_radians(), lon.to_radians()));
-                lon += 8.0;
-            }
-            lat += 8.0;
-        }
-        v
-    })
-}
 fn project(lat: f64, lon: f64, yaw: f64, pitch: f64) -> (f64, f64, f64) {
     let lam = lon + yaw;
     let x = lat.cos() * lam.sin();
@@ -1025,6 +1009,101 @@ fn marker_latlon(row: &TimelineRow, duration_s: f64, idx: usize) -> (f64, f64) {
     let scatter = ((idx * 37) % 21) as f64 - 10.0;
     (base + scatter, lon)
 }
+fn continent(lat: f64, lon: f64) -> f64 {
+    // Procedural landmass field (sum of travelling sines); >0.12 reads as land.
+    (3.0 * lon + 1.7 * (2.0 * lat).sin()).sin() * 0.6
+        + (4.0 * lat - 1.3 * lon).sin() * 0.35
+        + (7.0 * lon + 9.0 * lat).sin() * 0.2
+        + (11.0 * lat - 5.0 * lon).sin() * 0.12
+}
+#[derive(Default)]
+struct SeverityMaps {
+    cpu_busy: std::collections::BTreeMap<i64, f64>, // elapsed -> busy fraction 0..1
+    mem_avail_pct: std::collections::BTreeMap<i64, f64>,
+    rates: HashMap<(String, String, i64), f64>, // (labels, metric, end elapsed) -> units/s
+    mem_total: f64,
+}
+fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps {
+    let mut m = SeverityMaps::default();
+    let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
+    let mut last_rate: HashMap<(String, String), (i64, f64)> = Default::default();
+    for r in rows {
+        if !r.is_metric { continue; }
+        if r.name == "mem.total_bytes" { if let Some(v) = r.value { m.mem_total = v; } }
+        if r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
+            if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
+        }
+        if matches!(r.name.as_str(), "disk.write_bytes" | "disk.read_bytes" | "net.rx_bytes" | "net.tx_bytes" | "process.cpu_ticks") {
+            if let Some(v) = r.value {
+                let key = (r.labels.clone(), r.name.clone());
+                if let Some((pel, pv)) = last_rate.get(&key) {
+                    let dt = (r.elapsed - pel) as f64 / 1e9;
+                    let dv = v - pv;
+                    if dt > 0.0 && dv >= 0.0 { m.rates.insert((r.labels.clone(), r.name.clone(), r.elapsed), dv / dt); }
+                }
+                last_rate.insert(key, (r.elapsed, v));
+            }
+        }
+    }
+    if let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) {
+        let pts: Vec<_> = by_t.iter().collect();
+        for w in pts.windows(2) {
+            let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
+            if dt > 0.0 { m.cpu_busy.insert(*w[1].0, ((dt - di) / dt).clamp(0.0, 1.0)); }
+        }
+    }
+    if m.mem_total > 0.0 {
+        for r in rows {
+            if r.is_metric && r.name == "mem.available_bytes" {
+                if let Some(v) = r.value { m.mem_avail_pct.insert(r.elapsed, v / m.mem_total); }
+            }
+        }
+    }
+    m
+}
+fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
+    if !row.is_metric {
+        return match row.name.as_str() {
+            "queue_overflow" => 0.95,
+            "process_exit" => 0.55,
+            "battery_status" => 0.5,
+            "recorder_stopped" => 0.08,
+            "process_snapshot" => 0.05,
+            "process_start" => 0.18,
+            _ => 0.3,
+        };
+    }
+    // Missing readings carry no severity signal (a desktop's absent battery
+    // must not render as a critical marker).
+    let Some(v) = row.value else { return 0.05; };
+    let busy = maps.cpu_busy.range(..=row.elapsed).next_back().map(|(_, v)| *v).unwrap_or(0.0);
+    let rate = maps.rates.get(&(row.labels.clone(), row.name.clone(), row.elapsed)).copied().unwrap_or(0.0);
+    let sev = if row.name.starts_with("cpu.") {
+        busy
+    } else if row.name == "process.cpu_ticks" {
+        (rate / 300.0).clamp(0.0, 1.0) // ticks/s; 300 ≈ 3 saturated cores at 100Hz
+    } else if row.name == "mem.available_bytes" {
+        1.0 - maps.mem_avail_pct.range(..=row.elapsed).next_back().map(|(_, p)| *p).unwrap_or(1.0)
+    } else if row.name == "mem.total_bytes" {
+        0.05
+    } else if row.name == "process.rss_bytes" {
+        if maps.mem_total > 0.0 { (v / (maps.mem_total * 0.25)).clamp(0.0, 1.0) } else { 0.1 }
+    } else if row.name.starts_with("disk.") {
+        (rate / 150e6).clamp(0.0, 1.0)
+    } else if row.name.starts_with("net.") {
+        (rate / 20e6).clamp(0.0, 1.0)
+    } else if row.name.starts_with("thermal.") {
+        (v / 95.0).clamp(0.0, 1.0)
+    } else if row.name == "battery.capacity_pct" {
+        (1.0 - v / 100.0).clamp(0.0, 1.0)
+    } else {
+        busy * 0.5
+    };
+    sev.clamp(0.0, 1.0)
+}
+fn marker_radius(sev: f64) -> i32 {
+    if sev >= 0.85 { 3 } else if sev >= 0.65 { 2 } else if sev >= 0.45 { 1 } else { 0 }
+}
 fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let theme = *app.theme();
     if app.globe_auto { app.globe_yaw += 0.05; }
@@ -1032,62 +1111,112 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let legend_h = 4usize;
     let canvas_h = h.saturating_sub(legend_h).max(1);
     let canvas_w = w;
-    let rv = ((canvas_h.min(canvas_w / 2)) as f64 / 2.0 * app.globe_zoom).max(1.0);
-    let rh = rv * 2.0;
+    // Half-block subpixels: 2 sub-rows per terminal row (cells are ~2:1 tall:wide).
+    let sub_h = canvas_h * 2;
+    let radius = ((sub_h.min(canvas_w)) as f64 / 2.0 * app.globe_zoom).max(1.0);
     let cx = (canvas_w as f64) / 2.0;
-    let cy = (canvas_h as f64) / 2.0;
-    // Cell grid: (char, color-code-or-empty)
-    let mut grid: Vec<Vec<(char, String)>> = vec![vec![(' ', String::new()); canvas_w]; canvas_h];
-    let shades: Vec<String> = (0..10).map(|i| rgb_fg(lerp(theme.accent2, theme.accent, i as f64 / 9.0))).collect();
-    for &(lat, lon) in globe_points().iter() {
-        let (x, y, z) = project(lat, lon, app.globe_yaw, pitch);
-        if z <= 0.05 { continue; }
-        let sx = (cx + x * rh).round() as i32;
-        let sy = (cy - y * rv).round() as i32;
-        if sx < 0 || sy < 0 || sx as usize >= canvas_w || sy as usize >= canvas_h { continue; }
-        let ch = if z > 0.85 { '#' } else if z > 0.6 { '+' } else if z > 0.35 { '.' } else { '·' };
-        let shade = &shades[((z.clamp(0.0, 1.0)) * 9.0) as usize];
-        grid[sy as usize][sx as usize] = (ch, shade.clone());
+    let cy = (sub_h as f64) / 2.0;
+    let maps = severity_maps(&app.loaded.rows);
+    // Subcell grid of RGB colors; None = empty space.
+    let mut grid: Vec<Vec<Option<(u8, u8, u8)>>> = vec![vec![None; canvas_w]; sub_h];
+    let light = (-0.45f64, 0.65f64, 0.62f64);
+    let llen = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
+    let light = (light.0 / llen, light.1 / llen, light.2 / llen);
+    let dark = (5u8, 5u8, 15u8);
+    for (sy2, grow) in grid.iter_mut().enumerate() {
+        for (sx, cell) in grow.iter_mut().enumerate() {
+            let nx = (sx as f64 - cx) / radius;
+            let ny = (cy - sy2 as f64) / radius;
+            let r2 = nx * nx + ny * ny;
+            if r2 > 1.0 {
+                // Atmosphere rim + sparse stars.
+                if r2 <= 1.12 {
+                    let f = ((r2 - 1.0) / 0.12).clamp(0.0, 1.0);
+                    *cell = Some(lerp(theme.accent, dark, 0.35 + f * 0.55));
+                } else if (sx * 73 + sy2 * 149) % 97 == 0 {
+                    *cell = Some((120, 120, 160));
+                }
+                continue;
+            }
+            let z = (1.0 - r2).sqrt();
+            // Inverse pitch rotation back to sphere lat/lon.
+            let y0 = ny * pitch.cos() + z * pitch.sin();
+            let z0 = -ny * pitch.sin() + z * pitch.cos();
+            let lat = y0.clamp(-1.0, 1.0).asin();
+            let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
+            let lambert = (nx * light.0 + ny * light.1 + z * light.2).clamp(-1.0, 1.0);
+            let shade = (0.18 + 0.82 * ((lambert + 0.4) / 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let land = continent(lat, lon) > 0.12;
+            let base = if land { theme.accent } else { theme.accent2 };
+            let dimmed = lerp(dark, base, 0.25 + 0.75 * shade);
+            *cell = Some(dimmed);
+        }
     }
-    // Metric markers on the surface, sampled evenly across the session.
+    // Severity-scaled markers: disc radius by severity tier.
     app.globe_markers.clear();
     let dur = app.loaded.summary.duration_s;
     let stride = (app.loaded.rows.len() / 240).max(1);
     for (idx, row) in app.loaded.rows.iter().enumerate() {
         if idx % stride != 0 { continue; }
+        let sev = severity_at(&maps, row);
         let (latd, lond) = marker_latlon(row, dur, idx);
         let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
         if z <= 0.1 { continue; }
-        let sx = (cx + x * rh).round() as i32;
-        let sy = (cy - y * rv).round() as i32;
-        if sx < 0 || sy < 0 || sx as usize >= canvas_w || sy as usize >= canvas_h { continue; }
-        let icon = family_icon(row).chars().next().unwrap_or('●');
-        grid[sy as usize][sx as usize] = (icon, family_color(row, &theme));
-        let label = if row.is_metric {
-            format!("{}={} @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), row.elapsed as f64 / 1e9)
-        } else {
-            format!("EVENT {} {} @+{:.1}s", row.name, row.payload, row.elapsed as f64 / 1e9)
-        };
-        // +1/+2: box border offset (globe box sits at x=0,y=1; content starts x=1,y=2).
-        app.globe_markers.push((sx as usize + 1, sy as usize + 2, label));
-    }
-    let mut lines: Vec<String> = Vec::new();
-    for row in &grid {
-        let mut line = String::new();
-        let mut cur = String::new();
-        for (ch, color) in row {
-            if *color != cur {
-                if !cur.is_empty() { line.push_str("\x1b[0m"); }
-                line.push_str(color);
-                cur = color.clone();
+        let mcx = (cx + x * radius).round() as i32;
+        let mcy = (cy - y * radius).round() as i32;
+        if mcx < -4 || mcy < -4 || mcx >= canvas_w as i32 + 4 || mcy >= sub_h as i32 + 4 { continue; }
+        let fam = if row.is_metric {
+            if row.name.starts_with("cpu.") { theme.cpu } else if row.name.starts_with("mem.") { theme.mem } else if row.name.starts_with("disk.") { theme.disk } else if row.name.starts_with("process.") { theme.proc } else if row.name.starts_with("net.") { theme.net } else { theme.accent2 }
+        } else { theme.accent2 };
+        let mcolor = if sev >= 0.85 { theme.accent2 } else { lerp(fam, (255, 255, 255), sev * 0.35) };
+        let mcolor = if sev < 0.2 { lerp(mcolor, dark, 0.45) } else { mcolor };
+        let rad = marker_radius(sev);
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx * dx + dy * dy > rad * rad + if rad == 1 { 1 } else { 0 } { continue; }
+                let (px, py) = (mcx + dx, mcy + dy);
+                if px >= 0 && py >= 0 && (px as usize) < canvas_w && (py as usize) < sub_h {
+                    grid[py as usize][px as usize] = Some(mcolor);
+                }
             }
-            line.push(*ch);
         }
-        if !cur.is_empty() { line.push_str("\x1b[0m"); }
+        if mcx >= 0 && mcy >= 0 && (mcx as usize) < canvas_w && (mcy as usize) < sub_h {
+            let label = if row.is_metric {
+                format!("{}={} sev={:.0}% @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), sev * 100.0, row.elapsed as f64 / 1e9)
+            } else {
+                format!("EVENT {} {} sev={:.0}% @+{:.1}s", row.name, row.payload, sev * 100.0, row.elapsed as f64 / 1e9)
+            };
+            app.globe_markers.push((mcx as usize + 1, (mcy as usize) / 2 + 2, label));
+        }
+    }
+    // Encode subcell pairs into half-blocks: ▀ (fg=top,bg=bottom), ▄, █, or space.
+    let mut lines: Vec<String> = Vec::new();
+    for row_i in 0..canvas_h {
+        let top = &grid[row_i * 2];
+        let bot = &grid[row_i * 2 + 1];
+        let mut line = String::new();
+        for x in 0..canvas_w {
+            match (top[x], bot[x]) {
+                (None, None) => line.push(' '),
+                (Some(c), None) => { line.push_str(&rgb_fg(c)); line.push('▀'); line.push_str("\x1b[0m"); }
+                (None, Some(c)) => { line.push_str(&rgb_fg(c)); line.push('▄'); line.push_str("\x1b[0m"); }
+                (Some(ct), Some(cb)) => {
+                    if ct == cb {
+                        line.push_str(&rgb_fg(ct));
+                        line.push('█');
+                    } else {
+                        line.push_str(&rgb_fg(ct));
+                        line.push_str(&rgb_bg(cb));
+                        line.push('▀');
+                    }
+                    line.push_str("\x1b[0m");
+                }
+            }
+        }
         lines.push(line);
     }
     let yaw_deg = ((app.globe_yaw.to_degrees() % 360.0) + 360.0) % 360.0;
-    lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
+    lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers · size ∝ severity", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
     lines.push(trunc(&format!("selected: {}", if app.status.is_empty() { "(click a marker)".to_string() } else { app.status.clone() }), w));
     lines.push(trunc("drag or hjkl/arrows rotate · wheel zoom · click marker · Esc back", w));
     while lines.len() < h { lines.push(" ".repeat(w)); }
@@ -1353,6 +1482,39 @@ mod tests {
         let (lat, lon) = marker_latlon(&r, 10.0, 3);
         assert_eq!(lon, 180.0);
         assert!((25.0..=45.0).contains(&lat), "cpu lat band: {lat}");
+    }
+    #[test]
+    fn severity_scaling() {
+        let s = 1_000_000_000i64;
+        let rows = vec![
+            mrow(0, "mem.total_bytes", 16_000.0),
+            mrow(0, "mem.available_bytes", 15_000.0),
+            mrow(s, "mem.available_bytes", 800.0), // 5% left -> critical
+            mrow(2 * s, "disk.write_bytes", 0.0),
+            mrow(3 * s, "disk.write_bytes", 150e6),
+        ];
+        let maps = severity_maps(&rows);
+        assert!(severity_at(&maps, &rows[2]) > 0.9, "mem nearly exhausted");
+        assert!(severity_at(&maps, &rows[1]) < 0.1, "mem healthy");
+        assert_eq!(severity_at(&maps, &rows[4]), 1.0, "150MB/s write = max severity");
+        let mut missing = mrow(4 * s, "battery.capacity_pct", 0.0);
+        missing.value = None;
+        assert!(severity_at(&maps, &missing) < 0.1, "missing battery must not be critical");
+        assert_eq!(marker_radius(0.9), 3);
+        assert_eq!(marker_radius(0.7), 2);
+        assert_eq!(marker_radius(0.5), 1);
+        assert_eq!(marker_radius(0.1), 0);
+        // Continent field has both land and ocean somewhere.
+        let mut land = false;
+        let mut ocean = false;
+        for li in 0..40 {
+            for lo in 0..80 {
+                let v = continent((li as f64 / 40.0 - 0.5) * std::f64::consts::PI, lo as f64 / 80.0 * std::f64::consts::TAU);
+                if v > 0.12 { land = true; }
+                if v < 0.0 { ocean = true; }
+            }
+        }
+        assert!(land && ocean);
     }
     #[test]
     fn mem_min_tracks_later_dip() {
