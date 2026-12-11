@@ -191,6 +191,7 @@ fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
 #[derive(Default)]
 struct CollectState {
     procs: HashMap<(i64, i64), String>, // (pid,starttime) -> comm
+    snapshotted: bool, // first scan baselines pre-existing processes silently (one snapshot event)
     proc_last: HashMap<(i64, i64), (f64, f64)>, // last emitted (cpu_ticks, rss_bytes) per process
     battery_status: HashMap<String, String>,
 }
@@ -204,6 +205,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     static PAGE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let page = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64);
     let mut out = Vec::new();
+    let mut snapshot_count: i64 = 0;
     let mut seen: HashSet<(i64, i64)> = HashSet::new();
     let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
     for e in entries.flatten() {
@@ -213,8 +215,12 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
         let key = (p.pid, p.starttime);
         seen.insert(key);
         if let std::collections::hash_map::Entry::Vacant(e) = state.procs.entry(key) {
-            let comm: String = p.comm.chars().take(64).collect();
-            out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
+            if state.snapshotted {
+                let comm: String = p.comm.chars().take(64).collect();
+                out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
+            } else {
+                snapshot_count += 1; // pre-existing at session start: baseline, not a start event
+            }
             e.insert(p.comm.clone());
         }
         let cpu = p.utime + p.stime;
@@ -225,6 +231,10 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             out.push(ml("process.rss_bytes", rss, "bytes", labels));
             state.proc_last.insert(key, (cpu, rss));
         }
+    }
+    if !state.snapshotted {
+        out.push(ev("process_snapshot", "proc", format!("processes={snapshot_count}")));
+        state.snapshotted = true;
     }
     let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
     for k in exited {
@@ -509,18 +519,37 @@ struct TimelineRow {
     elapsed: i64, wall: i64, is_metric: bool, name: String,
     value: Option<f64>, quality: String, labels: String, source: String, payload: String, text: String,
 }
-fn load_timeline(conn: &Connection, session: i64, limit: usize) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
+#[derive(Default, Clone)]
+struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Option<String>, kind: Option<String> }
+fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
+    use rusqlite::types::Value;
     let mut out = Vec::new();
-    let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels FROM metrics WHERE session_id=?1 ORDER BY elapsed_ns LIMIT ?2")?;
-    let rows = st.query_map(params![session, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
+    // Filters are applied in SQL before LIMIT, so --limit counts matching rows only.
+    // A metric filter empties events and vice versa (AND semantics across types).
+    let (mut msql, mut mvals) = ("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels FROM metrics WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
+    if let Some(s) = f.since_ns { msql += &format!(" AND elapsed_ns>=?{}", mvals.len() + 1); mvals.push(s.into()); }
+    if let Some(s) = f.until_ns { msql += &format!(" AND elapsed_ns<=?{}", mvals.len() + 1); mvals.push(s.into()); }
+    if f.kind.is_some() { msql += " AND 1=0"; }
+    if let Some(m) = &f.metric { msql += &format!(" AND metric=?{}", mvals.len() + 1); mvals.push(m.clone().into()); }
+    msql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", mvals.len() + 1);
+    mvals.push((limit as i64).into());
+    let mut st = conn.prepare(&msql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
     for r in rows {
         let (el, wall, metric, v, q, labels) = r?;
         let val = v.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
         out.push(TimelineRow { elapsed: el, wall, is_metric: true, text: format!("METRIC {metric}={val} q={q} {labels}"), name: metric, value: v, quality: q, labels, ..Default::default() });
     }
     drop(st);
-    let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns LIMIT ?2")?;
-    let rows = st.query_map(params![session, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+    let (mut esql, mut evals) = ("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
+    if let Some(s) = f.since_ns { esql += &format!(" AND elapsed_ns>=?{}", evals.len() + 1); evals.push(s.into()); }
+    if let Some(s) = f.until_ns { esql += &format!(" AND elapsed_ns<=?{}", evals.len() + 1); evals.push(s.into()); }
+    if f.metric.is_some() { esql += " AND 1=0"; }
+    if let Some(k) = &f.kind { esql += &format!(" AND kind=?{}", evals.len() + 1); evals.push(k.clone().into()); }
+    esql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", evals.len() + 1);
+    evals.push((limit as i64).into());
+    let mut st = conn.prepare(&esql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     for r in rows {
         let (el, wall, kind, src, payload) = r?;
         out.push(TimelineRow { elapsed: el, wall, is_metric: false, text: format!("EVENT {kind} src={src} {payload}"), name: kind, source: src, payload, ..Default::default() });
@@ -528,14 +557,14 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize) -> Result<Vec<Ti
     out.sort_by_key(|r| r.elapsed);
     Ok(out)
 }
-fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 {
         println!("{}", if json { "[]" } else { "no sessions" });
         return Ok(());
     }
-    let rows = load_timeline(&conn, session, limit)?;
+    let rows = load_timeline(&conn, session, limit, filter)?;
     if json {
         // Machine-readable output (Phase 6): timeline only; `report` stays human-readable prose.
         let items: Vec<String> = rows.iter().take(limit).map(|r| {
@@ -577,14 +606,14 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     }
     let by_t = cpu_totals(cpu_rows.iter().map(|(e, m, v)| (*e, m.as_str(), *v)));
     let pts: Vec<_> = by_t.iter().collect();
-    println!("\n## Derived CPU busy% (from counter deltas; flags are correlations, not proven cause)");
+    println!("\n## Derived CPU busy% (from counter deltas; intervals >50% busy flagged; correlations, not proven cause)");
     let mut sum = 0.0; let mut cnt = 0; let mut maxbusy = 0.0f64;
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
         if dt > 0.0 {
             let busy = (dt - di) / dt * 100.0;
             sum += busy; cnt += 1; maxbusy = maxbusy.max(busy);
-            if busy > 90.0 { println!("FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
+            if busy > 50.0 { println!("FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
         }
     }
     if cnt > 0 { println!("cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
@@ -607,7 +636,7 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     for r in rows { let (w, k, p) = r?; println!("{} EVENT {k} {p}", fmt_time(w)); }
-    println!("\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
+    println!("\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- process.* rows emit only on change; absence means unchanged, not unavailable.\n- process_snapshot at session start stands in for pre-existing processes (no per-process start events).\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
     Ok(())
 }
 /// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
@@ -643,7 +672,7 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
 fn usage() -> ! {
-    eprintln!("blackbox <record|status|timeline|report|prune> [options]\n  record  [--db PATH] [--seconds N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N");
+    eprintln!("blackbox <record|status|timeline|report|prune> [options]\n  record  [--db PATH] [--seconds N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N");
     std::process::exit(2)
 }
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -669,7 +698,11 @@ fn main() {
     let res = match args[1].as_str() {
         "record" => cmd_record(db, opt_parsed(&args, "--seconds")),
         "status" => cmd_status(&db, args.iter().any(|a| a == "--json")),
-        "timeline" => cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json")),
+        "timeline" => {
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage() } else { (s * 1e9) as i64 });
+            let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
+            cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
+        }
         "report" => cmd_report(&db, session),
         "prune" => cmd_prune(&db, required_keep_sessions(&args)),
         _ => usage(),

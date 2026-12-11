@@ -4,6 +4,12 @@
 
 ### Changed
 
+- Human-usability pass (from blind-diagnosis exercise): `timeline` gains
+  `--since`/`--until` (elapsed seconds, decimals allowed), `--metric`, and
+  `--kind` filters applied in SQL before LIMIT; first process scan emits one
+  `process_snapshot` event instead of ~330 `process_start` events; report CPU
+  flag threshold 90% → 50% interval busy (an 8-thread hog on 12 threads at
+  ~70% now flags) and Limitations now state change-only process rows inline.
 - Audit fixes: `prune` now requires `--keep-sessions` (bare prune previously
   defaulted to deleting everything); existing parent directories are no longer
   chmodded (only newly created ones are 0700) and the DB file is set 0600;
