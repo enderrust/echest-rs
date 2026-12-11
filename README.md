@@ -32,6 +32,7 @@ cargo build --release
 ./target/release/blackbox report   --db /tmp/bb.db   # derived busy%, top processes, events, gaps
 ./target/release/blackbox prune    --db /tmp/bb.db --keep-sessions 3
 ./target/release/blackbox watch    --db /tmp/bb.db   # live summary view (2s refresh, Ctrl-C to exit)
+./target/release/blackbox tui      --db /tmp/bb.db   # interactive explorer (branch feat/tui)
 ./target/release/blackbox timeline --db /tmp/bb.db --json   # machine-readable output
 ./target/release/blackbox status   --db /tmp/bb.db --json
 ```

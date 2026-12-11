@@ -4,6 +4,12 @@
 
 ### Changed
 
+- New `tui` command (branch `feat/tui`): hand-rolled interactive terminal
+  explorer — no new crates (std + existing libc for termios/poll). Scrollable
+  timeline with summary pane (CPU sparkline, peaks, top process), detail pane,
+  live `/` text filter, `m`/`e` type toggles, Tab focus, `r` refresh,
+  `a` auto-refresh, `?` help overlay, `q` quit with terminal restore
+  (including on panic). Needs a tty; use `timeline`/`report` otherwise.
 - Hyprland discovery now tries all candidate sockets (env-signature first,
   then other instance dirs newest-first): a stale socket file left by a dead
   compositor instance no longer traps reconnects forever (verified by
