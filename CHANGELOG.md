@@ -4,6 +4,13 @@
 
 ### Changed
 
+- Daily-driver pass: `record --keep-sessions N` auto-prunes older sessions on
+  startup (bounds storage); main-loop idle sleep now aligns to the next
+  collector deadline instead of a flat 100 ms tick (≤~1 wakeup/s idle);
+  `report` adds timestamped memory minimum and per-device peak disk
+  read/write rates; `--kind metric|event` work as type filters; systemd user
+  unit in `contrib/blackbox.service` (README "Daily use"); compositor-restart
+  reconnect covered by stress test (fake socket drop + re-accept).
 - Human-usability pass (from blind-diagnosis exercise): `timeline` gains
   `--since`/`--until` (elapsed seconds, decimals allowed), `--metric`, and
   `--kind` filters applied in SQL before LIMIT; first process scan emits one

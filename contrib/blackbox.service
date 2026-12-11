@@ -1,0 +1,13 @@
+[Unit]
+Description=BlackBox local-first incident recorder
+After=default.target
+
+[Service]
+Type=simple
+# Adjust the path if the binary lives elsewhere (e.g. /usr/bin/blackbox).
+ExecStart=%h/.cargo/bin/blackbox record --keep-sessions 20
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

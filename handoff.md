@@ -102,22 +102,23 @@ recovery), each diagnosed blind by a fresh subagent allowed only
    move `v0.1.0` tag or bump, fold CHANGELOG "Unreleased", create GitHub
    Release. Then — only on owner's explicit go — push and merge
    `docs/foundation-spec` → `main`, fix repo description/name.
-2. **Report symmetry:** only CPU gets interval flags. Memory-low and disk-rate
-   peaks require manual delta arithmetic (both blind diagnosers did this).
-   Add derived flags for available-memory drop and per-device write/read rates.
+2. **Report symmetry — partially done:** timestamped memory minimum and
+   per-device peak disk rates added. Still missing: threshold *flags* for
+   memory/disk (rates are printed as numbers to interpret).
 3. **Top-process list lacks `comm`:** labels are pid+starttime only; snapshot
    processes have no comm anywhere. Joining the nearest start/snapshot event
    would name culprits inline. (Kernel comm is also truncated to 15 chars.)
-4. **Timeline ergonomics:** `--kind metric|event` silently returns empty —
-   either support type filters or list valid kinds in usage. JSON is one giant
-   line. Text timestamps truncate to seconds.
+4. **Timeline ergonomics:** `--kind metric|event` type filters added. Still:
+   JSON is one giant line, text timestamps truncate to seconds, no `--pid`
+   filter.
 5. **Structural by-design limits:** no per-process disk/network IO, no
    cmdline/PPID (privacy), 2s sampling misses sub-2s processes, no
-   config file/tuning flags (intervals hardcoded), no daemon/systemd unit,
-   Linux x86_64 only.
+   config file/tuning flags (intervals hardcoded; retention via
+   `record --keep-sessions`, systemd unit in `contrib/`), Linux x86_64 only.
 6. **Untested corners:** true ENOSPC (tested via read-only dir + `/dev/full`),
-   WAL NORMAL vs FULL benchmark (FULL chosen), forced compositor-restart,
-   other Hyprland versions than local 0.57.2, schema migration beyond v1.
+   WAL NORMAL vs FULL benchmark (FULL chosen), other Hyprland versions than
+   local 0.57.2, schema migration beyond v1. (Compositor-restart reconnect is
+   now covered by a fake-socket stress test.)
 
 ## Findings collection (Obsidian)
 
