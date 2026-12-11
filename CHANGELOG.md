@@ -4,10 +4,13 @@
 
 ### Changed
 
-- TUI globe view (`z`): animated rotating wireframe globe with session
-  metrics/events plotted as colored surface markers (longitude = session
-  time, latitude = metric family). Drag or hjkl/arrows to rotate, wheel or
-  `+`/`-` zoom, space pauses, click a marker to inspect it.
+- TUI globe view (`z`): animated filled globe (per-cell back-projection,
+  half-block subpixels, procedural continents, terminator lighting,
+  atmosphere rim) with session metrics/events plotted as surface markers
+  whose disc size scales with severity (cpu busy, mem pressure, disk/net
+  rates, thermal, event kind; missing readings stay tiny). Longitude =
+  session time, latitude = metric family. Drag or hjkl/arrows to rotate,
+  wheel or `+`/`-` zoom, space pauses, click a marker to inspect it.
 - New `tui` command (branch `feat/tui`): hand-rolled interactive terminal
   explorer — no new crates (std + existing libc for termios/poll). Rounded
   panes, metric-family colors, search highlighting, CPU sparkline, memory
