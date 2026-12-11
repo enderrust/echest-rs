@@ -19,7 +19,7 @@ fn restore_terminal() {
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &m) };
     }
     let mut so = std::io::stdout();
-    let _ = write!(so, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+    let _ = write!(so, "\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?25h\x1b[?1049l");
     let _ = so.flush();
 }
 struct RawGuard;
@@ -45,7 +45,7 @@ impl RawGuard {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
         }
         let mut so = std::io::stdout();
-        write!(so, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")?;
+        write!(so, "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h")?;
         so.flush()?;
         Ok(RawGuard)
     }
@@ -638,6 +638,13 @@ impl App {
                     self.globe_yaw += (x as i32 - lx as i32) as f64 * 0.02;
                     self.globe_pitch = (self.globe_pitch + (y as i32 - ly as i32) as f64 * 0.02).clamp(-1.2, 1.2);
                 }
+            } else if code & 32 != 0 && code & 3 == 0 && !self.mouse_down {
+                // Hover: inspect nearest marker in place.
+                if let Some((mx, my, label)) = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs()) {
+                    if (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs() <= 3 && self.status != *label {
+                        self.status = label.clone();
+                    }
+                }
             } else if code & 3 == 0 && code & 32 == 0 {
                 self.mouse_down = true;
                 // Click: inspect nearest marker within 2 cells.
@@ -1104,16 +1111,24 @@ fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
 fn marker_radius(sev: f64) -> i32 {
     if sev >= 0.85 { 3 } else if sev >= 0.65 { 2 } else if sev >= 0.45 { 1 } else { 0 }
 }
+fn globe_radius(canvas_w: usize, sub_h: usize, zoom: f64) -> f64 {
+    // 0.8 fit factor leaves headroom for the atmosphere rim (1.12x disc
+    // radius) so the planet never clips at the canvas edge at zoom=1.
+    ((canvas_w.min(sub_h)) as f64 / 2.0 * zoom * 0.8).max(1.0)
+}
+fn tier_label(sev: f64) -> &'static str {
+    if sev >= 0.85 { "CRITICAL" } else if sev >= 0.65 { "HIGH" } else if sev >= 0.45 { "MEDIUM" } else if sev >= 0.2 { "low" } else { "normal" }
+}
 fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let theme = *app.theme();
     if app.globe_auto { app.globe_yaw += 0.05; }
     let pitch = app.globe_pitch + (app.frame_count as f64 * 0.02).sin() * 0.25;
-    let legend_h = 4usize;
+    let legend_h = 6usize;
     let canvas_h = h.saturating_sub(legend_h).max(1);
     let canvas_w = w;
     // Half-block subpixels: 2 sub-rows per terminal row (cells are ~2:1 tall:wide).
     let sub_h = canvas_h * 2;
-    let radius = ((sub_h.min(canvas_w)) as f64 / 2.0 * app.globe_zoom).max(1.0);
+    let radius = globe_radius(canvas_w, sub_h, app.globe_zoom);
     let cx = (canvas_w as f64) / 2.0;
     let cy = (sub_h as f64) / 2.0;
     let maps = severity_maps(&app.loaded.rows);
@@ -1182,9 +1197,9 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
         }
         if mcx >= 0 && mcy >= 0 && (mcx as usize) < canvas_w && (mcy as usize) < sub_h {
             let label = if row.is_metric {
-                format!("{}={} sev={:.0}% @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), sev * 100.0, row.elapsed as f64 / 1e9)
+                format!("{}={} sev={:.0}% ({}) @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
             } else {
-                format!("EVENT {} {} sev={:.0}% @+{:.1}s", row.name, row.payload, sev * 100.0, row.elapsed as f64 / 1e9)
+                format!("EVENT {} {} sev={:.0}% ({}) @+{:.1}s", row.name, row.payload, sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
             };
             app.globe_markers.push((mcx as usize + 1, (mcy as usize) / 2 + 2, label));
         }
@@ -1218,7 +1233,8 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let yaw_deg = ((app.globe_yaw.to_degrees() % 360.0) + 360.0) % 360.0;
     lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers · size ∝ severity", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
     lines.push(trunc(&format!("selected: {}", if app.status.is_empty() { "(click a marker)".to_string() } else { app.status.clone() }), w));
-    lines.push(trunc("drag or hjkl/arrows rotate · wheel zoom · click marker · Esc back", w));
+    lines.push(trunc("severity size: ███ ≥85% · ██ ≥65% · ▓ ≥45% · ▒ low · · normal log", w));
+    lines.push(trunc("drag or hjkl/arrows rotate · wheel zoom · hover/click marker · Esc back", w));
     while lines.len() < h { lines.push(" ".repeat(w)); }
     lines
 }
@@ -1515,6 +1531,16 @@ mod tests {
             }
         }
         assert!(land && ocean);
+    }
+    #[test]
+    fn globe_radius_fits_canvas() {
+        let r = globe_radius(108, 50, 1.0);
+        assert_eq!(r, 20.0);
+        assert!(r * 1.12 <= 25.0, "rim must fit vertically: {r}");
+        assert!(r * 1.12 <= 54.0, "rim must fit horizontally: {r}");
+        assert_eq!(tier_label(0.9), "CRITICAL");
+        assert_eq!(tier_label(0.5), "MEDIUM");
+        assert_eq!(tier_label(0.1), "normal");
     }
     #[test]
     fn mem_min_tracks_later_dip() {
