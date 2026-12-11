@@ -2,12 +2,12 @@
 use std::process::Command;
 
 #[allow(dead_code)]
-pub fn bin() -> &'static str { env!("CARGO_BIN_EXE_blackbox") }
+pub fn bin() -> &'static str { env!("CARGO_BIN_EXE_echest") }
 
 /// Temp DB file path (cli.rs style), stale artifacts removed.
 #[allow(dead_code)]
 pub fn tmp(name: &str) -> String {
-    let p = std::env::temp_dir().join(format!("blackbox-test-{}-{name}.db", std::process::id()));
+    let p = std::env::temp_dir().join(format!("echest-test-{}-{name}.db", std::process::id()));
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(p.with_extension("db-wal"));
     let _ = std::fs::remove_file(p.with_extension("db-shm"));
@@ -17,7 +17,7 @@ pub fn tmp(name: &str) -> String {
 /// Fresh temp directory + DB path inside it (stress.rs style).
 #[allow(dead_code)]
 pub fn tmpdb(name: &str) -> (String, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("blackbox-stress-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("echest-stress-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("bb.db");

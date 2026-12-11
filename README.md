@@ -1,8 +1,8 @@
-# BlackBox
+# Echest
 
 **A local-first Linux incident recorder.**
 
-BlackBox records a bounded history of system metrics and events so you can investigate what happened before, during, and after a slowdown, crash, or desktop failure.
+Echest records a bounded history of system metrics and events so you can investigate what happened before, during, and after a slowdown, crash, or desktop failure.
 
 It is intended to answer questions such as:
 - What changed in the 30 seconds before the desktop became unresponsive?
@@ -10,7 +10,7 @@ It is intended to answer questions such as:
 - Did CPU, disk, or network activity spike around the same time?
 - Which Hyprland events occurred during the session?
 
-BlackBox is an observability and diagnostic tool, not a replacement for a live system monitor. It records evidence and helps reconstruct timelines; it does not promise to identify the exact cause of every failure.
+Echest is an observability and diagnostic tool, not a replacement for a live system monitor. It records evidence and helps reconstruct timelines; it does not promise to identify the exact cause of every failure.
 
 ## Project status
 
@@ -25,22 +25,22 @@ burst/churn/storage-failure tests, reproducible tarball packaging
 
 ```sh
 cargo build --release
-./target/release/blackbox record                 # until Ctrl-C; DB: ~/.local/share/blackbox/blackbox.db
-./target/release/blackbox record --db /tmp/bb.db --seconds 60
-./target/release/blackbox status   --db /tmp/bb.db   # sessions + integrity_check
-./target/release/blackbox timeline --db /tmp/bb.db --limit 50
-./target/release/blackbox report   --db /tmp/bb.db   # derived busy%, top processes, events, gaps
-./target/release/blackbox prune    --db /tmp/bb.db --keep-sessions 3
-./target/release/blackbox watch    --db /tmp/bb.db   # live summary view (2s refresh, Ctrl-C to exit)
-./target/release/blackbox timeline --db /tmp/bb.db --json   # machine-readable output
-./target/release/blackbox status   --db /tmp/bb.db --json
+./target/release/echest record                 # until Ctrl-C; DB: ~/.local/share/echest/echest.db
+./target/release/echest record --db /tmp/bb.db --seconds 60
+./target/release/echest status   --db /tmp/bb.db   # sessions + integrity_check
+./target/release/echest timeline --db /tmp/bb.db --limit 50
+./target/release/echest report   --db /tmp/bb.db   # derived busy%, top processes, events, gaps
+./target/release/echest prune    --db /tmp/bb.db --keep-sessions 3
+./target/release/echest watch    --db /tmp/bb.db   # live summary view (2s refresh, Ctrl-C to exit)
+./target/release/echest timeline --db /tmp/bb.db --json   # machine-readable output
+./target/release/echest status   --db /tmp/bb.db --json
 ```
 
 ## Packaging
 
 ```sh
 cargo install --path .          # or:
-./scripts/package.sh            # reproducible dist/blackbox-0.1.0-x86_64-linux.tar.gz + .sha256
+./scripts/package.sh            # reproducible dist/echest-0.1.0-x86_64-linux.tar.gz + .sha256
 ```
 
 Release notes: [CHANGELOG.md](CHANGELOG.md). Interface decision (CLI now, TUI
@@ -54,18 +54,18 @@ pruning older sessions on each start:
 ```sh
 cargo install --path .
 mkdir -p ~/.config/systemd/user
-cp contrib/blackbox.service ~/.config/systemd/user/   # adjust ExecStart path if needed
+cp contrib/echest.service ~/.config/systemd/user/   # adjust ExecStart path if needed
 systemctl --user daemon-reload
-systemctl --user enable --now blackbox
-journalctl --user -u blackbox -f                       # logs (recording/storage errors)
-./target/release/blackbox report                       # after an incident, using the default DB
+systemctl --user enable --now echest
+journalctl --user -u echest -f                       # logs (recording/storage errors)
+./target/release/echest report                       # after an incident, using the default DB
 ```
 
-Stop with `systemctl --user stop blackbox` (SIGTERM → graceful flush). A second
+Stop with `systemctl --user stop echest` (SIGTERM → graceful flush). A second
 manual `record` on the same DB is rejected by the single-instance flock.
 
 Backups: stop the recorder first (clean close checkpoints the WAL), or copy
-`blackbox.db` **together with** `blackbox.db-wal` and `blackbox.db-shm`.
+`echest.db` **together with** `echest.db-wal` and `echest.db-shm`.
 Copying the `.db` file alone silently loses everything still only in the WAL,
 and a WAL copy without `-shm` needs a writable directory to open.
 

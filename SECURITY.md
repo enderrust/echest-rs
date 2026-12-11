@@ -2,7 +2,7 @@
 
 ## Goals
 
-BlackBox should run as an ordinary desktop process and keep collected data under the user's control:
+Echest should run as an ordinary desktop process and keep collected data under the user's control:
 - no root requirement or privileged service;
 - no network listener, telemetry, or remote upload;
 - local storage with restrictive permissions;
@@ -44,7 +44,7 @@ Malformed kernel/socket input must not cause normal-operation panics. Validate l
 
 ## Threat model and limitations
 
-BlackBox is not a security boundary or tamper-proof audit system. A process with the same user privileges may read or alter its files. A compromised kernel can falsify observations. Capture cannot be guaranteed during a complete system lockup, power loss, or storage failure. Reports must state gaps and limitations.
+Echest is not a security boundary or tamper-proof audit system. A process with the same user privileges may read or alter its files. A compromised kernel can falsify observations. Capture cannot be guaranteed during a complete system lockup, power loss, or storage failure. Reports must state gaps and limitations.
 
 Known operational limits:
 

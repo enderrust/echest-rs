@@ -57,7 +57,7 @@ fn prune_requires_keep_sessions() {
 #[test]
 fn existing_dir_untouched_and_db_private() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("blackbox-perms-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("echest-perms-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let db = dir.join("bb.db").to_string_lossy().into_owned();
     std::fs::create_dir_all(&dir).unwrap();
@@ -184,7 +184,7 @@ fn watch_renders_summary() {
     let _ = child.kill();
     let out = child.wait_with_output().expect("watch output");
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("BlackBox watch"), "{s}");
+    assert!(s.contains("Echest watch"), "{s}");
     assert!(s.contains("session=1"), "{s}");
     assert!(s.contains("cpu busy"), "{s}");
 }
