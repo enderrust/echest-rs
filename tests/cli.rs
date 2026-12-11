@@ -20,6 +20,8 @@ fn record_query_report_prune() {
     let r = String::from_utf8_lossy(&report.stdout);
     assert!(r.contains("cpu.user_ticks"), "{r}");
     assert!(r.contains("Derived CPU busy"), "{r}");
+    assert!(r.contains("Peak disk rates"), "{r}");
+    assert!(r.contains("memory available min=") && r.contains(" at +"), "{r}");
     assert!(r.contains("mem.available_bytes"), "{r}");
     let timeline = Command::new(bin()).args(["timeline", "--db", &db, "--limit", "20"]).output().unwrap();
     assert!(String::from_utf8_lossy(&timeline.stdout).contains("METRIC"), "timeline");
@@ -112,6 +114,30 @@ fn timeline_filters_and_snapshot() {
     let s = String::from_utf8_lossy(&t.stdout);
     let starts = s.matches("\"kind\":\"process_start\"").count();
     assert!(starts < 50, "snapshot flood back? process_start count={starts}");
+    // type pseudo-kinds
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--kind", "metric"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert!(s.contains("\"type\":\"metric\"") && !s.contains("\"type\":\"event\""), "{s}");
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--kind", "event"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    assert!(s.contains("\"type\":\"event\"") && !s.contains("\"type\":\"metric\""), "{s}");
+}
+
+#[test]
+fn record_auto_retention_prunes_old_sessions() {
+    let db = tmp("retention");
+    for _ in 0..3 {
+        let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().expect("run");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1", "--keep-sessions", "1"]).output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("retention: pruned 2 old sessions"), "{s}");
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout);
+    assert_eq!(s.matches("session=").count(), 2, "{s}"); // kept newest old (3) + new (4)
+    assert!(s.contains("session=4") && s.contains("session=3"), "{s}");
+    assert!(!s.contains("session=1 "), "{s}");
 }
 #[test]
 fn kill9_recovers() {

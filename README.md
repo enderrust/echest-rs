@@ -45,6 +45,24 @@ cargo install --path .          # or:
 Release notes: [CHANGELOG.md](CHANGELOG.md). Interface decision (CLI now, TUI
 evaluated and deferred): see CHANGELOG "Phase 6 interface decision".
 
+## Daily use (systemd user service)
+
+Record continuously in the background; `--keep-sessions 20` bounds storage by
+pruning older sessions on each start:
+
+```sh
+cargo install --path .
+mkdir -p ~/.config/systemd/user
+cp contrib/blackbox.service ~/.config/systemd/user/   # adjust ExecStart path if needed
+systemctl --user daemon-reload
+systemctl --user enable --now blackbox
+journalctl --user -u blackbox -f                       # logs (recording/storage errors)
+./target/release/blackbox report                       # after an incident, using the default DB
+```
+
+Stop with `systemctl --user stop blackbox` (SIGTERM → graceful flush). A second
+manual `record` on the same DB is rejected by the single-instance flock.
+
 ## Principles
 
 - **Local by default:** no telemetry uploads, cloud dependency, or network listener.

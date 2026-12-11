@@ -100,3 +100,44 @@ fn storage_failures_surface() {
     assert!(!ok2, "/dev/full must not report success");
     assert!(!stderr2.contains("panic"), "no panic allowed: {stderr2}");
 }
+
+/// Compositor restart: server drops the connection, recorder must reconnect
+/// (bounded backoff) and keep recording events from the new connection.
+#[test]
+fn compositor_restart_reconnects() {
+    let (db, dir) = tmpdb("restart");
+    let runtime = dir.join("runtime");
+    let sockdir = runtime.join("hypr").join("fakesig2");
+    std::fs::create_dir_all(&sockdir).unwrap();
+    let listener = UnixListener::bind(sockdir.join(".socket2.sock")).expect("bind fake hypr socket");
+    std::thread::spawn(move || {
+        let mut generation = 0u32;
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let base = generation * 100;
+            let mut buf = String::new();
+            for i in 0..5 { buf.push_str(&format!("workspace>>{}\n", base + i)); }
+            let _ = c.write_all(buf.as_bytes());
+            let _ = c.flush();
+            generation += 1;
+            if generation == 1 {
+                drop(c); // compositor died: connection closes after first batch
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(30)); // hold second connection open
+                let _ = c;
+            }
+        }
+    });
+    let out = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "9"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("HYPRLAND_INSTANCE_SIGNATURE", "fakesig2")
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("record");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, timeline, _) = run(&["timeline", "--db", &db, "--json", "--limit", "200000"]);
+    for marker in ["\"payload\":\"0\"", "\"payload\":\"4\"", "\"payload\":\"100\"", "\"payload\":\"104\""] {
+        assert!(timeline.contains(marker), "missing {marker} (pre- or post-restart events lost)");
+    }
+    eprintln!("restart: workspace events={}", timeline.matches("\"kind\":\"workspace\"").count());
+}
