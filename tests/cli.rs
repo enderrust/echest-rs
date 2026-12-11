@@ -238,7 +238,9 @@ fn tui_pty_smoke() {
     let mut stdin = child.stdin.take().unwrap();
     std::thread::spawn(move || {
         let _ = stdin.write_all(b"jj");
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = stdin.write_all(b"\x1b[<65;10;5M"); // SGR mouse wheel-down over timeline
+        std::thread::sleep(std::time::Duration::from_millis(300));
         let _ = stdin.write_all(b"/cpu.user_ticks\r");
         std::thread::sleep(std::time::Duration::from_millis(400));
         let _ = stdin.write_all(b"q");
@@ -246,7 +248,7 @@ fn tui_pty_smoke() {
     });
     let out = child.wait_with_output().expect("tui under script");
     let s = String::from_utf8_lossy(&out.stdout);
-    assert!(s.contains("BlackBox TUI"), "no TUI frame rendered:\n{s}");
+    assert!(s.contains("BLACKBOX"), "no TUI frame rendered:\n{s}");
     assert!(s.contains("Timeline"), "{s}");
     assert!(s.contains("Summary"), "{s}");
     assert!(s.contains("cpu.user_ticks"), "{s}");

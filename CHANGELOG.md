@@ -5,10 +5,14 @@
 ### Changed
 
 - New `tui` command (branch `feat/tui`): hand-rolled interactive terminal
-  explorer — no new crates (std + existing libc for termios/poll). Scrollable
-  timeline with summary pane (CPU sparkline, peaks, top process), detail pane,
-  live `/` text filter, `m`/`e` type toggles, Tab focus, `r` refresh,
-  `a` auto-refresh, `?` help overlay, `q` quit with terminal restore
+  explorer — no new crates (std + existing libc for termios/poll). Rounded
+  panes, metric-family colors, search highlighting, CPU sparkline, memory
+  gauge, top-process bars, timeline scrollbar. Mouse support (wheel scroll,
+  click-to-select/focus, scrollbar jump, double-click detail) plus robust
+  keyboard input (split escape sequences, modified arrows, WASD/hjkl).
+  Live `/` filter as you type, `m`/`e` type toggles, `o` sort cycle,
+  `f` follow mode, fullscreen detail (Enter), Tab focus, `r` refresh,
+  `A` auto-refresh, `?` help overlay, `q` quit with terminal restore
   (including on panic). Needs a tty; use `timeline`/`report` otherwise.
 - Hyprland discovery now tries all candidate sockets (env-signature first,
   then other instance dirs newest-first): a stale socket file left by a dead
