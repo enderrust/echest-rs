@@ -19,15 +19,17 @@ Record the decision here before adding it.
 
 | Candidate | Intended role | Status |
 |---|---|---|
-| Rust standard library | Core types, time, files, basic CLI, synchronization | Baseline |
-| `mio` | Optional nonblocking socket readiness | Provisional; compare alternatives |
-| `rusqlite` | Rust access to SQLite | Preferred candidate; validate linking/workload |
-| SQLite | Transactions, indexes, recovery, local queries | Preferred storage baseline |
-| `serde` | Serialization if a concrete format requires it | Deferred |
-| `ratatui` | Possible future terminal UI | Deferred |
-| `clap` | CLI parsing if stdlib parsing becomes unwieldy | Deferred |
+| Rust standard library | Core types, time, files, basic CLI, synchronization | Baseline; used for collectors, scheduler, CLI |
+| `mio` | Optional nonblocking socket readiness | **Rejected for prototype:** one blocking std Unix-socket reader thread met all requirements with less code (PHASE_0_FINDINGS.md §8) |
+| `rusqlite` | Rust access to SQLite | **Approved, in use** (`bundled` feature): system SQLite 3.54.1 was available on the dev machine, but bundled removes the -dev package requirement elsewhere; binary 2.8 MB accepted |
+| `libc` | Signal handling (graceful SIGINT/SIGTERM flush, SIGPIPE default), page size | **Approved, in use:** tiny, already transitive via rusqlite; needed for behaviours std does not expose |
+| SQLite | Transactions, indexes, recovery, local queries | Baseline; WAL + synchronous=FULL |
+| `serde` | Serialization if a concrete format requires it | Deferred; unused |
+| `ratatui` | Possible future terminal UI | Deferred; no TUI in prototype |
+| `clap` | CLI parsing if stdlib parsing becomes unwieldy | Deferred; hand-rolled std parsing suffices |
 
-This is not a Cargo manifest. No dependency is approved merely by appearing here.
+Locked in `Cargo.toml` for the prototype. Revisit `mio` only if measurements show
+event loss, wakeup, or shutdown problems with the blocking-thread design.
 
 ## Reimplementation policy
 

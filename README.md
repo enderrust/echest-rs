@@ -14,7 +14,23 @@ BlackBox is an observability and diagnostic tool, not a replacement for a live s
 
 ## Project status
 
-**Planning / specification stage.** No collector, recorder, database, or user interface has been implemented. Technical choices documented here are proposals until validated in Phase 0.
+**Working prototype (Phase 0–5 of the roadmap).** The recorder, collectors, Hyprland
+integration, SQLite persistence, and CLI query/report path are implemented and tested
+(`cargo test`). Phase 6 (interface refinement) is partially done — CLI only, no TUI.
+Phase 7 (hardening) is partially done — recovery/privacy/perf tests pass on the
+development machine; packaging beyond `cargo build` is not yet done.
+
+## Usage
+
+```sh
+cargo build --release
+./target/release/blackbox record                 # until Ctrl-C; DB: ~/.local/share/blackbox/blackbox.db
+./target/release/blackbox record --db /tmp/bb.db --seconds 60
+./target/release/blackbox status   --db /tmp/bb.db   # sessions + integrity_check
+./target/release/blackbox timeline --db /tmp/bb.db --limit 50
+./target/release/blackbox report   --db /tmp/bb.db   # derived busy%, top processes, events, gaps
+./target/release/blackbox prune    --db /tmp/bb.db --keep-sessions 3
+```
 
 ## Principles
 
@@ -58,7 +74,11 @@ BlackBox is an observability and diagnostic tool, not a replacement for a live s
 
 ## Development status
 
-The current branch establishes the design baseline only. Implementation begins after the open decisions and Phase 0 validation work in [ROADMAP.md](ROADMAP.md) are reviewed.
+Design baseline plus prototype implementation. Phase 0 validation results and final
+dependency decisions are recorded in [PHASE_0_FINDINGS.md](PHASE_0_FINDINGS.md) §8 and
+[DEPENDENCIES.md](DEPENDENCIES.md). Remaining work is tracked in [ROADMAP.md](ROADMAP.md):
+profile-driven tuning (especially process-collection cost/storage growth), packaging,
+and release preparation.
 
 ## License
 

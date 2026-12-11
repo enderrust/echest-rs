@@ -1,0 +1,628 @@
+//! BlackBox prototype: local-first Linux incident recorder.
+//! Std-only collectors + one blocking Hyprland reader thread + SQLite.
+//! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
+
+use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst); }
+
+const SCHEMA_V1: &str = "
+CREATE TABLE IF NOT EXISTS sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at_unix_ns INTEGER NOT NULL,
+  ended_at_unix_ns INTEGER,
+  schema_version INTEGER NOT NULL,
+  dropped_samples INTEGER NOT NULL DEFAULT 0,
+  inserted_samples INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS metrics(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
+  metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '',
+  quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
+  kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
+";
+
+// ---------- time ----------
+fn now_ns() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
+}
+fn fmt_time(ns: i64) -> String {
+    let s = ns.div_euclid(1_000_000_000);
+    let (days, secs) = (s.div_euclid(86400), s.rem_euclid(86400));
+    let (y, m, d) = civil(days);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+fn civil(days: i64) -> (i64, i64, i64) { // Howard Hinnant's algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+/// No catch-up storms: a missed deadline resets to now+interval.
+fn next_deadline(prev: Instant, interval: Duration, now: Instant) -> Instant {
+    let n = prev + interval;
+    if n > now { n } else { now + interval }
+}
+
+// ---------- observations ----------
+#[derive(Debug, Clone, PartialEq)]
+enum Obs {
+    Metric { metric: String, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
+    Event { kind: String, source: &'static str, payload: String },
+}
+fn m(metric: &str, value: f64, unit: &'static str) -> Obs {
+    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels: String::new() }
+}
+fn ml(metric: &str, value: f64, unit: &'static str, labels: String) -> Obs {
+    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels }
+}
+fn unavailable(metric: &str) -> Obs {
+    Obs::Metric { metric: metric.into(), value: None, unit: "", quality: "unavailable", labels: String::new() }
+}
+fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
+    Obs::Event { kind: kind.into(), source, payload: payload.chars().take(512).collect() }
+}
+
+// ---------- parsers (pure, tested) ----------
+fn parse_cpu(s: &str) -> Vec<Obs> {
+    let names = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal", "guest", "guest_nice"];
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("cpu ") {
+            return rest.split_whitespace().zip(names).filter_map(|(v, n)| {
+                v.parse::<f64>().ok().map(|x| m(&format!("cpu.{n}_ticks"), x, "ticks"))
+            }).collect();
+        }
+    }
+    vec![unavailable("cpu.total_ticks")]
+}
+fn parse_meminfo(s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        let (Some(k), Some(v)) = (p.next(), p.next()) else { continue };
+        let Ok(kb) = v.parse::<f64>() else { continue };
+        match k {
+            "MemTotal:" => out.push(m("mem.total_bytes", kb * 1024.0, "bytes")),
+            "MemAvailable:" => out.push(m("mem.available_bytes", kb * 1024.0, "bytes")),
+            "SwapTotal:" => out.push(m("mem.swap_total_bytes", kb * 1024.0, "bytes")),
+            "SwapFree:" => out.push(m("mem.swap_free_bytes", kb * 1024.0, "bytes")),
+            _ => {}
+        }
+    }
+    if out.is_empty() { vec![unavailable("mem.available_bytes")] } else { out }
+}
+fn parse_diskstats(s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 { continue; }
+        let dev = f[2];
+        if dev.starts_with("loop") || dev.starts_with("ram") { continue; }
+        let num = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
+        let labels = format!("dev={dev}");
+        out.push(ml("disk.read_bytes", num(5) * 512.0, "bytes", labels.clone()));
+        out.push(ml("disk.write_bytes", num(9) * 512.0, "bytes", labels.clone()));
+        out.push(ml("disk.reads_completed", num(3), "count", labels.clone()));
+        out.push(ml("disk.writes_completed", num(7), "count", labels));
+    }
+    if out.is_empty() { vec![unavailable("disk.read_bytes")] } else { out }
+}
+fn parse_netdev(s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() < 9 { continue; }
+        let labels = format!("iface={}", iface.trim());
+        if let Ok(v) = f[0].parse::<f64>() { out.push(ml("net.rx_bytes", v, "bytes", labels.clone())); }
+        if let Ok(v) = f[8].parse::<f64>() { out.push(ml("net.tx_bytes", v, "bytes", labels)); }
+    }
+    if out.is_empty() { vec![unavailable("net.rx_bytes")] } else { out }
+}
+struct ProcStat { pid: i64, comm: String, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
+fn parse_proc_stat(s: &str) -> Option<ProcStat> {
+    // comm may contain spaces/parens: pid before first '(', rest after LAST ')'.
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close <= open { return None; }
+    let pid: i64 = s[..open].trim().parse().ok()?;
+    let comm = s[open + 1..close].to_string();
+    let f: Vec<&str> = s[close + 1..].split_whitespace().collect(); // f[0] = field 3 (state)
+    if f.len() < 22 { return None; }
+    Some(ProcStat {
+        pid, comm,
+        utime: f.get(11)?.parse().ok()?,   // field 14
+        stime: f.get(12)?.parse().ok()?,   // field 15
+        starttime: f.get(19)?.parse().ok()?, // field 22
+        rss_pages: f.get(21)?.parse().ok()?, // field 24
+    })
+}
+fn parse_hypr_line(line: &str) -> Option<(String, String)> {
+    let (kind, data) = line.trim_end().split_once(">>")?;
+    // Never store full window titles (SECURITY.md): strip title fields per event shape.
+    let payload = match kind {
+        // openwindow>>ADDR,WS,CLASS,TITLE
+        "openwindow" => data.split(',').take(3).collect::<Vec<_>>().join(","),
+        // closewindow>>ADDR,TITLE  |  activewindow>>CLASS,TITLE
+        "closewindow" => data.split(',').next().unwrap_or("").into(),
+        "activewindow" => data.split(',').next().unwrap_or("").into(),
+        _ => data.chars().take(256).collect(),
+    };
+    Some((kind.to_string(), payload))
+}
+
+// ---------- collectors ----------
+fn read(path: &str) -> Option<String> { std::fs::read_to_string(path).ok() }
+fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
+    match kind {
+        "cpu" => read("/proc/stat").map(|s| parse_cpu(&s)).unwrap_or_else(|| vec![unavailable("cpu.total_ticks")]),
+        "mem" => read("/proc/meminfo").map(|s| parse_meminfo(&s)).unwrap_or_else(|| vec![unavailable("mem.available_bytes")]),
+        "disk" => read("/proc/diskstats").map(|s| parse_diskstats(&s)).unwrap_or_else(|| vec![unavailable("disk.read_bytes")]),
+        "net" => read("/proc/net/dev").map(|s| parse_netdev(&s)).unwrap_or_else(|| vec![unavailable("net.rx_bytes")]),
+        "proc" => collect_procs(state),
+        "thermal" => collect_sensors(state, true),
+        "battery" => collect_sensors(state, false),
+        _ => vec![],
+    }
+}
+#[derive(Default)]
+struct CollectState {
+    procs: HashMap<(i64, i64), String>, // (pid,starttime) -> comm
+    battery_status: HashMap<String, String>,
+}
+fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64;
+    let mut out = Vec::new();
+    let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
+    for e in entries.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
+        let Some(txt) = read(&format!("/proc/{pid}/stat")) else { continue }; // exited mid-scan: skip
+        let Some(p) = parse_proc_stat(&txt) else { continue };
+        let key = (p.pid, p.starttime);
+        seen.insert(key);
+        if !state.procs.contains_key(&key) {
+            let comm: String = p.comm.chars().take(64).collect();
+            out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
+            state.procs.insert(key, p.comm.clone());
+        }
+        let labels = format!("pid={} starttime={}", p.pid, p.starttime);
+        out.push(ml("process.cpu_ticks", p.utime + p.stime, "ticks", labels.clone()));
+        out.push(ml("process.rss_bytes", p.rss_pages.max(0) as f64 * page, "bytes", labels));
+    }
+    let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
+    for k in exited {
+        let comm = state.procs.remove(&k).unwrap_or_default();
+        out.push(ev("process_exit", "proc", format!("pid={} starttime={} comm={}", k.0, k.1, comm.chars().take(64).collect::<String>())));
+    }
+    out
+}
+fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
+    let mut out = Vec::new();
+    if thermal {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("thermal_zone") { continue; }
+                if let Some(t) = read(&format!("/sys/class/thermal/{name}/temp")) {
+                    if let Ok(c) = t.trim().parse::<f64>() {
+                        out.push(ml("thermal.temp_celsius", c / 1000.0, "celsius", format!("zone={name}")));
+                    }
+                }
+            }
+        }
+        if out.is_empty() { vec![unavailable("thermal.temp_celsius")] } else { out }
+    } else {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("BAT") { continue; }
+                if let Some(cap) = read(&format!("/sys/class/power_supply/{name}/capacity")) {
+                    if let Ok(v) = cap.trim().parse::<f64>() {
+                        out.push(ml("battery.capacity_pct", v, "pct", format!("bat={name}")));
+                    }
+                }
+                if let Some(st) = read(&format!("/sys/class/power_supply/{name}/status")) {
+                    let st = st.trim().to_string();
+                    if state.battery_status.get(&name).map(|s| s != &st).unwrap_or(true) {
+                        out.push(ev("battery_status", "sys", format!("bat={name} status={st}")));
+                        state.battery_status.insert(name.clone(), st);
+                    }
+                }
+            }
+        }
+        if out.is_empty() { vec![unavailable("battery.capacity_pct")] } else { out }
+    }
+}
+
+// ---------- Hyprland reader thread ----------
+fn hypr_socket() -> Option<PathBuf> {
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let p = Path::new(&rt).join("hypr").join(sig).join(".socket2.sock");
+        if p.exists() { return Some(p); }
+    }
+    let rd = std::fs::read_dir(Path::new(&rt).join("hypr")).ok()?;
+    rd.flatten().map(|e| e.path().join(".socket2.sock")).find(|p| p.exists())
+}
+fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropped: std::sync::Arc<AtomicU64>) {
+    let mut backoff = Duration::from_secs(1);
+    while !STOP.load(Ordering::SeqCst) {
+        let Some(path) = hypr_socket() else { std::thread::sleep(backoff); continue };
+        let Ok(stream) = UnixStream::connect(&path) else { std::thread::sleep(backoff); continue };
+        backoff = Duration::from_secs(1);
+        let mut lines = BufReader::new(stream);
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match lines.read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Some((k, p)) = parse_hypr_line(&buf) {
+                        if tx.try_send((k, p, Instant::now())).is_err() { dropped.fetch_add(1, Ordering::Relaxed); }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(backoff); // bounded reconnect, no busy loop
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+// ---------- storage ----------
+fn default_db() -> PathBuf {
+    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+    base.join("blackbox").join("blackbox.db")
+}
+fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let conn = Connection::open(path)?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > 1 { return Err(format!("unsupported schema version {v}").into()); }
+    conn.execute_batch(SCHEMA_V1)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?; // batch commits ~1s: durability cost negligible (see findings)
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+    if v == 0 { conn.pragma_update(None, "user_version", 1)?; }
+    Ok(conn)
+}
+fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let wall = now_ns();
+    let mut n = 0;
+    {
+        let mut sm = tx.prepare_cached("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+        let mut se = tx.prepare_cached("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES(?1,?2,?3,?4,?5,?6)")?;
+        let elapsed = origin.elapsed().as_nanos() as i64;
+        for r in rows {
+            match r {
+                Obs::Metric { metric, value, unit, quality, labels } => {
+                    sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
+                    n += 1;
+                }
+                Obs::Event { kind, source, payload } => {
+                    se.execute(params![session, elapsed, wall, kind, source, payload])?;
+                    n += 1;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(n)
+}
+fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn std::error::Error>> {
+    match want {
+        Some(id) => Ok(id),
+        None => Ok(conn.query_row("SELECT COALESCE(MAX(id),0) FROM sessions", [], |r| r.get(0))?),
+    }
+}
+
+// ---------- record ----------
+fn cmd_record(db_path: PathBuf, seconds: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+    }
+    let mut conn = open_db(&db_path)?;
+    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,1)", params![now_ns()])?;
+    let session = conn.last_insert_rowid();
+    let origin = Instant::now();
+    let (tx, rx) = sync_channel::<(String, String, Instant)>(1024);
+    let dropped = std::sync::Arc::new(AtomicU64::new(0));
+    let hypr = std::thread::spawn({ let d = dropped.clone(); move || hypr_thread(tx, d) });
+    let _ = hypr; // process exit / duration end terminates it; STOP only checked on reconnect
+
+    // Spec intervals (PROJECT_SPEC.md), deadlines reset without catch-up bursts.
+    let mut sched: Vec<(&str, Duration, Instant)> = [
+        ("cpu", 1), ("mem", 2), ("disk", 1), ("net", 2), ("proc", 2), ("thermal", 5), ("battery", 10),
+    ].iter().map(|(k, s)| (*k, Duration::from_secs(*s), Instant::now())).collect();
+    let mut state = CollectState::default();
+    let mut inserted: u64 = 0;
+    let mut dropped_seen: u64 = 0;
+    let deadline = seconds.map(|s| origin + Duration::from_secs(s));
+    println!("recording session={session} db={} (Ctrl-C to stop)", db_path.display());
+
+    while !STOP.load(Ordering::SeqCst) {
+        if deadline.map_or(false, |d| Instant::now() >= d) { break; }
+        // drain hyprland events (bounded queue: overflow counted, never silent)
+        let mut rows: Vec<Obs> = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok((kind, payload, at)) => {
+                    let _ = at;
+                    rows.push(ev(&kind, "hyprland", payload));
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        let d = dropped.load(Ordering::Relaxed);
+        if d > dropped_seen {
+            rows.push(ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen)));
+            dropped_seen = d;
+        }
+        let now = Instant::now();
+        for (kind, interval, next) in sched.iter_mut() {
+            if now >= *next {
+                rows.extend(collect(kind, &mut state));
+                *next = next_deadline(*next, *interval, now);
+            }
+        }
+        if !rows.is_empty() {
+            match insert_batch(&mut conn, session, origin, &rows) {
+                Ok(n) => inserted += n as u64,
+                Err(e) => eprintln!("storage error (rows not persisted): {e}"), // never fake success
+            }
+        }
+        // wait up to 100ms for hyprland wakeup, else tick collectors
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((kind, payload, _)) => {
+                let mut rows = vec![ev(&kind, "hyprland", payload)];
+                rows.extend(collect_if_due(&mut sched, &mut state));
+                if let Ok(n) = insert_batch(&mut conn, session, origin, &rows) { inserted += n as u64; }
+            }
+            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+        }
+    }
+    let total_dropped = dropped.load(Ordering::Relaxed);
+    let mut tail = vec![ev("recorder_stopped", "core", format!("inserted={inserted} dropped_events={total_dropped}"))];
+    tail.extend(collect_if_due(&mut sched, &mut state));
+    let _ = insert_batch(&mut conn, session, origin, &tail);
+    conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
+        params![now_ns(), total_dropped as i64, inserted as i64, session])?;
+    println!("stopped session={session} inserted={inserted} dropped_events={total_dropped} interrupted={}", STOP.load(Ordering::SeqCst));
+    Ok(())
+}
+fn collect_if_due(sched: &mut [(&str, Duration, Instant)], state: &mut CollectState) -> Vec<Obs> {
+    let now = Instant::now();
+    let mut out = Vec::new();
+    for (kind, interval, next) in sched.iter_mut() {
+        if now >= *next { out.extend(collect(kind, state)); *next = next_deadline(*next, *interval, now); }
+    }
+    out
+}
+
+// ---------- query / report / status / prune ----------
+fn cmd_status(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = open_db(path)?;
+    let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    println!("db={} integrity_check={integ}", path.display());
+    let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
+    for r in rows {
+        let (id, started, ended, dropped, inserted) = r?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM metrics WHERE session_id=?1", params![id], |x| x.get(0))?;
+        let e: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE session_id=?1", params![id], |x| x.get(0))?;
+        println!("session={id} start={} end={} metrics={n} events={e} inserted={inserted} dropped_events={dropped}",
+            fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted".into()));
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct TimelineRow { elapsed: i64, wall: i64, text: String }
+fn load_timeline(conn: &Connection, session: i64) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels FROM metrics WHERE session_id=?1 ORDER BY elapsed_ns")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
+    for r in rows {
+        let (el, wall, metric, v, q, labels) = r?;
+        let val = v.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
+        out.push(TimelineRow { elapsed: el, wall, text: format!("METRIC {metric}={val} q={q} {labels}") });
+    }
+    drop(st);
+    let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+    for r in rows {
+        let (el, wall, kind, src, payload) = r?;
+        out.push(TimelineRow { elapsed: el, wall, text: format!("EVENT {kind} src={src} {payload}") });
+    }
+    out.sort_by_key(|r| r.elapsed);
+    Ok(out)
+}
+fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = open_db(path)?;
+    let session = latest_session(&conn, session)?;
+    if session == 0 { println!("no sessions"); return Ok(()); }
+    for r in load_timeline(&conn, session)?.iter().take(limit) {
+        println!("+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), r.text);
+    }
+    Ok(())
+}
+fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = open_db(path)?;
+    let session = latest_session(&conn, session)?;
+    if session == 0 { println!("no sessions"); return Ok(()); }
+    let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    println!("# BlackBox report\nsession={session}\nstart={}\nend={}",
+        fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted (gap after last sample)".into()));
+    println!("\n## Collector health (per metric: samples, unavailable rows)");
+    let mut st = conn.prepare("SELECT metric,COUNT(*),SUM(CASE WHEN quality!='ok' THEN 1 ELSE 0 END) FROM metrics WHERE session_id=?1 GROUP BY metric ORDER BY metric")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+    for r in rows { let (mname, n, bad) = r?; println!("{mname}: samples={n} unavailable={bad}"); }
+    drop(st);
+    // Derived CPU busy% between consecutive aggregate samples (correlation only, not causation).
+    let mut by_t: std::collections::BTreeMap<i64, (f64, f64)> = Default::default(); // elapsed -> (total,idle+iowait)
+    let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
+    for r in rows {
+        let (el, mn, v) = r?;
+        let e = by_t.entry(el).or_default();
+        e.0 += v;
+        if mn == "cpu.idle_ticks" || mn == "cpu.iowait_ticks" { e.1 += v; }
+    }
+    drop(st);
+    let pts: Vec<_> = by_t.iter().collect();
+    println!("\n## Derived CPU busy% (from counter deltas; flags are correlations, not proven cause)");
+    let mut sum = 0.0; let mut cnt = 0; let mut maxbusy = 0.0f64;
+    for w in pts.windows(2) {
+        let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
+        if dt > 0.0 {
+            let busy = (dt - di) / dt * 100.0;
+            sum += busy; cnt += 1; maxbusy = maxbusy.max(busy);
+            if busy > 90.0 { println!("FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
+        }
+    }
+    if cnt > 0 { println!("cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
+    // Memory low-water mark.
+    if let Ok((mn, tot)) = conn.query_row("SELECT MIN(value),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns LIMIT 1) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes'", params![session], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))) {
+        if tot > 0.0 { println!("\nmemory available min={:.1}% of total", mn / tot * 100.0); }
+    }
+    // Top processes by cpu_ticks delta (pid+starttime identity).
+    let mut first: HashMap<String, f64> = Default::default();
+    let mut last: HashMap<String, f64> = Default::default();
+    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' ORDER BY elapsed_ns")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+    for r in rows { let (l, v) = r?; first.entry(l.clone()).or_insert(v); last.insert(l, v); }
+    drop(st);
+    let mut deltas: Vec<_> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
+    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    println!("\n## Top processes by CPU ticks delta (labels=pid,starttime)");
+    for (d, k) in deltas.iter().take(10) { println!("{k}: +{d:.0} ticks"); }
+    println!("\n## Events");
+    let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    for r in rows { let (w, k, p) = r?; println!("{} EVENT {k} {p}", fmt_time(w)); }
+    println!("\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
+    Ok(())
+}
+fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let mut conn = open_db(path)?;
+    let ids: Vec<i64> = {
+        let mut st = conn.prepare("SELECT id FROM sessions ORDER BY id DESC")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let drop_ids = &ids[(keep.max(0) as usize).min(ids.len())..];
+    let tx = conn.transaction()?;
+    for id in drop_ids {
+        tx.execute("DELETE FROM metrics WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM events WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
+    }
+    tx.commit()?;
+    println!("pruned {} sessions, kept {}", drop_ids.len(), ids.len() - drop_ids.len());
+    Ok(())
+}
+
+// ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
+fn usage() -> ! {
+    eprintln!("blackbox <record|status|timeline|report|prune> [options]\n  record  [--db PATH] [--seconds N]\n  status  [--db PATH]\n  timeline [--db PATH] [--session ID] [--limit N]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N");
+    std::process::exit(2)
+}
+fn opt(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+fn main() {
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 { usage(); }
+    let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let session = opt(&args, "--session").and_then(|s| s.parse().ok());
+    let res = match args[1].as_str() {
+        "record" => cmd_record(db, opt(&args, "--seconds").and_then(|s| s.parse().ok())),
+        "status" => cmd_status(&db),
+        "timeline" => cmd_timeline(&db, session, opt(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(200)),
+        "report" => cmd_report(&db, session),
+        "prune" => cmd_prune(&db, opt(&args, "--keep-sessions").and_then(|s| s.parse().ok()).unwrap_or(0)),
+        _ => usage(),
+    };
+    if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }
+}
+#[allow(dead_code)]
+fn _unused(_: &mut dyn Read) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proc_stat_comm_with_spaces_and_parens() {
+        // comm = "weird (name) x": fields after LAST ')' only.
+        let s = "123 (weird (name) x) S 1 2 3 4 5 6 7 8 9 10 100 20 0 0 0 0 0 0 555 999 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0";
+        let p = parse_proc_stat(s).expect("parse");
+        assert_eq!(p.pid, 123);
+        assert_eq!(p.comm, "weird (name) x");
+        assert_eq!(p.utime, 100.0);
+        assert_eq!(p.stime, 20.0);
+        assert_eq!(p.starttime, 555);
+        assert_eq!(p.rss_pages, 42); // field 24; 999 above is field 23 (vsize)
+    }
+    #[test]
+    fn proc_stat_rejects_truncated() { assert!(parse_proc_stat("1 (x) S 1 2").is_none()); }
+    #[test]
+    fn hypr_strips_window_titles() {
+        assert_eq!(parse_hypr_line("openwindow>>0x1,2,firefox,Secret Title").unwrap().1, "0x1,2,firefox");
+        assert_eq!(parse_hypr_line("closewindow>>0x1,Secret Title").unwrap().1, "0x1");
+        assert_eq!(parse_hypr_line("activewindow>>firefox,Secret Title").unwrap().1, "firefox");
+        assert_eq!(parse_hypr_line("workspace>>2").unwrap().1, "2");
+    }
+    #[test]
+    fn no_catchup_after_missed_deadline() {
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(60);
+        let n = next_deadline(t0, Duration::from_secs(1), late);
+        assert!(n >= late + Duration::from_secs(1) - Duration::from_millis(1));
+        assert!(n < late + Duration::from_secs(2));
+    }
+    #[test]
+    fn parsers_skip_loop_and_parse_counters() {
+        assert!(parse_cpu("cpu  1 2 3 4 5 6 7 8 9 10\n").len() == 10);
+        let d = parse_diskstats("   7       0 loop0 1 0 8 0 2 0 16 0 0 0 0 0 0 0 0 0 0\n 259       0 nvme0n1 10 0 100 0 20 0 200 0 0 0 0 0 0 0 0 0 0\n");
+        assert_eq!(d.len(), 4);
+        assert!(matches!(&d[0], Obs::Metric { metric, value: Some(v), .. } if metric=="disk.read_bytes" && *v==51200.0));
+        let n = parse_netdev("Inter-|   Receive        |  Transmit\n  eth0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n");
+        assert_eq!(n.len(), 2);
+        assert_eq!(fmt_time(0), "1970-01-01 00:00:00Z");
+    }
+    #[test]
+    fn meminfo_bytes() {
+        let o = parse_meminfo("MemTotal:       1024 kB\nMemAvailable:    512 kB\n");
+        assert_eq!(o.len(), 2);
+        assert!(matches!(&o[1], Obs::Metric { value: Some(v), .. } if *v == 524288.0));
+    }
+}

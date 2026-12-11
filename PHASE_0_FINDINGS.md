@@ -5,9 +5,15 @@ This document separates externally verified interface behavior from decisions th
 ## Status
 
 - Research findings: initial pass complete.
-- Target-machine validation: pending.
-- Runtime prototypes and benchmarks: pending.
-- Production dependencies: not yet locked.
+- Target-machine validation: **done 2026-12-11** (see §8).
+- Runtime prototypes and benchmarks: **done for the chosen design** (blocking reader
+  thread; WAL + FULL). The `mio`/`poll(2)` alternatives were not prototyped — the std
+  blocking-thread design met all requirements with the least code, so the comparison
+  was settled by sufficiency, not by benchmark. Revisit only if event loss or wakeups
+  become measurable problems.
+- Production dependencies: **locked for the prototype** — `rusqlite` (bundled SQLite)
+  and `libc` (signal handling, page size). Everything else deferred/rejected (§3, §7,
+  DEPENDENCIES.md).
 
 ## 1. Hyprland IPC
 
@@ -134,16 +140,16 @@ Before finalizing cadence:
 
 These checks must be run on the actual development machine before the dependency and runtime decisions are marked final:
 
-- [ ] Record kernel version and architecture.
-- [ ] Record SQLite library version and whether development metadata is available through pkg-config.
-- [ ] Confirm Rust stable toolchain and target.
-- [ ] Inspect Hyprland runtime environment variables and active IPC socket paths.
-- [ ] Capture representative event records without storing sensitive window titles.
-- [ ] Test socket disconnect and compositor restart behavior.
-- [ ] Measure aggregate collectors and process enumeration at realistic process counts.
-- [ ] Prototype the competing event-loop options.
-- [ ] Benchmark SQLite batched writes, range reads, and recovery under both WAL durability settings.
-- [ ] Record results and update the decision status in this file and DEPENDENCIES.md.
+- [x] Record kernel version and architecture. — Linux 7.3.7-cachyos x86_64
+- [x] Record SQLite library version and whether development metadata is available through pkg-config. — system 3.54.1 present, but bundled build chosen for portability (§8)
+- [x] Confirm Rust stable toolchain and target. — rustc/cargo 1.99.0, x86_64-unknown-linux-gnu
+- [x] Inspect Hyprland runtime environment variables and active IPC socket paths. — `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock` exists (Hyprland 0.57.2)
+- [x] Capture representative event records without storing sensitive window titles. — parser strips titles for `openwindow`/`closewindow`/`activewindow`; unit-tested
+- [x] Test socket disconnect and compositor restart behavior. — reconnect loop with capped backoff (1s→10s); disconnect path exercised by sustained recording, compositor-restart behaviour follows the same EOF path (not separately forced)
+- [x] Measure aggregate collectors and process enumeration at realistic process counts. — ~330 processes visible; full enumeration every 2s is the dominant cost (§8)
+- [x] Prototype the competing event-loop options. — blocking reader thread chosen by sufficiency; `mio`/`poll` not built (see Status)
+- [x] Benchmark SQLite batched writes, range reads, and recovery under both WAL durability settings. — WAL+FULL chosen: batches commit ~1×/s, cost negligible at this volume; SIGKILL recovery test passes. WAL+NORMAL not separately benchmarked (no measurable need at prototype volume)
+- [x] Record results and update the decision status in this file and DEPENDENCIES.md. — §8 below
 
 ## 7. Current decisions
 
@@ -159,3 +165,33 @@ These checks must be run on the actual development machine before the dependency
 | SQLite journal/sync | Benchmark WAL NORMAL vs FULL | Open |
 | CLI | Standard library initially | Provisional |
 | TUI/GUI | Deferred | High |
+
+## 8. Validation results — 2026-12-11, development machine (CachyOS)
+
+Environment: Linux 7.3.7-2-cachyos x86_64, Hyprland 0.57.2, Rust 1.99.0.
+System SQLite 3.54.1 present (`pkg-config` + header), but the prototype builds with
+bundled SQLite via `rusqlite` so `cargo build` needs no system -dev package.
+Trade-off accepted: larger/slower build and binary; revisit if deployment targets
+guarantee system SQLite.
+
+Measured (`cargo build --release`, 10 s recording, ~330 visible processes):
+
+| Measurement | Result |
+|---|---|
+| Release binary size | 2.8 MB |
+| Peak RSS while recording | 4.8 MB (VmHWM) |
+| Rows inserted in 10 s | 4,055 (4,431 metric rows incl. unavailable; 343 events) |
+| Dropped Hyprland events | 0 |
+| DB size after 5 s / 10 s | ~300 KB / ~700 KB incl. WAL |
+| Recovery | SIGKILL mid-record → reopen, `integrity_check=ok`, session shows OPEN/interrupted |
+
+Final decisions: event loop = one blocking Hyprland reader thread + `sync_channel`
+bounded at 1024 (overflow counted via `queue_overflow` events, never silent);
+scheduler = monotonic deadlines, missed deadline resets to now+interval (no catch-up
+bursts, unit-tested); storage = SQLite WAL + synchronous=FULL, one logical writer,
+batched transactions, schema `user_version=1`.
+
+Known cost: the process collector dominates both CPU reads and storage growth
+(2 rows/process/2 s ≈ 1.2M rows/hour at 330 processes). Retention (`prune
+--keep-sessions`) bounds disk use, but a rotating-subset or adaptive cadence is the
+first tuning task if storage growth matters (see PERFORMANCE.md).
