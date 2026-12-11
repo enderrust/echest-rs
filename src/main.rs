@@ -285,20 +285,39 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
 }
 
 // ---------- Hyprland reader thread ----------
-fn hypr_socket() -> Option<PathBuf> {
-    let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
+/// Candidate event sockets, most-likely-live first: the env-signature path
+/// (preferred session), then any other instance dirs newest-first. Trying
+/// every candidate matters: after a compositor restart the old socket file
+/// can linger on disk while only the new instance accepts connections —
+/// returning just the stale path would retry it forever.
+fn hypr_candidates() -> Vec<PathBuf> {
+    let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
     if let Ok(sig) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
         let p = Path::new(&rt).join("hypr").join(sig).join(".socket2.sock");
-        if p.exists() { return Some(p); }
+        if p.exists() { out.push(p); }
     }
-    let rd = std::fs::read_dir(Path::new(&rt).join("hypr")).ok()?;
-    rd.flatten().map(|e| e.path().join(".socket2.sock")).find(|p| p.exists())
+    if let Ok(rd) = std::fs::read_dir(Path::new(&rt).join("hypr")) {
+        let mut found: Vec<PathBuf> = rd.flatten().map(|e| e.path().join(".socket2.sock")).filter(|p| p.exists() && !out.contains(p)).collect();
+        // Newest socket file first (active instance is the most recently created).
+        found.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)));
+        out.extend(found);
+    }
+    out
 }
 fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropped: std::sync::Arc<AtomicU64>) {
     let mut backoff = Duration::from_secs(1);
     while !STOP.load(Ordering::SeqCst) {
-        let Some(path) = hypr_socket() else { std::thread::sleep(backoff); continue };
-        let Ok(stream) = UnixStream::connect(&path) else { std::thread::sleep(backoff); continue };
+        // Try every candidate: a stale socket file refuses instantly, the live instance accepts.
+        let mut stream = None;
+        for path in hypr_candidates() {
+            if let Ok(s) = UnixStream::connect(&path) { stream = Some(s); break; }
+        }
+        let Some(stream) = stream else {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+            continue;
+        };
         backoff = Duration::from_secs(1);
         let mut lines = BufReader::new(stream);
         let mut buf = String::new();
@@ -352,7 +371,8 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     if !path.is_file() {
         return Err(format!("database not found: {}", path.display()).into());
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("cannot open database {} read-only ({e}); if this is a WAL copy without its -shm file on read-only media, copy db+wal+shm to a writable directory first", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     Ok(conn)
 }
@@ -867,8 +887,11 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-fn usage() -> ! {
+fn print_usage() {
     eprintln!("blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]");
+}
+fn usage() -> ! {
+    print_usage();
     std::process::exit(2)
 }
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -896,6 +919,10 @@ fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
+    if matches!(args[1].as_str(), "--help" | "-h" | "help") {
+        print_usage();
+        return;
+    }
     let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
     let session = opt_parsed(&args, "--session");
     let res = match args[1].as_str() {
