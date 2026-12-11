@@ -2,6 +2,8 @@
 //! Std-only collectors + one blocking Hyprland reader thread + SQLite.
 //! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
 
+mod tui;
+
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -887,7 +889,7 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]";
+const USAGE: &str = "blackbox <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 fn print_usage(to_stderr: bool) {
     if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
 }
@@ -971,6 +973,12 @@ fn main() {
         "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
+        "tui" => {
+            validate_args(&args, &["db", "session", "since", "until", "metric", "kind"]);
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage() } else { (s * 1e9) as i64 });
+            let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
+            tui::cmd_tui(&db, session, &filter)
+        }
         _ => usage(),
     };
     if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }

@@ -223,6 +223,36 @@ fn help_everywhere_and_unknown_flags_rejected() {
 }
 
 #[test]
+fn tui_pty_smoke() {
+    use std::io::Write;
+    let db = tmp("tui");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("record");
+    assert!(out.status.success());
+    // Drive the TUI inside a pty (script(1)): move down twice, filter to
+    // cpu.user_ticks, then quit. stty pins a sane size for the pty.
+    let cmd = format!("stty rows 24 cols 100; exec {bin} tui --db {db}", bin = bin());
+    let mut child = Command::new("script")
+        .args(["-qec", &cmd, "/dev/null"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().expect("script");
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(b"jj");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = stdin.write_all(b"/cpu.user_ticks\r");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = stdin.write_all(b"q");
+        let _ = stdin.flush();
+    });
+    let out = child.wait_with_output().expect("tui under script");
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("BlackBox TUI"), "no TUI frame rendered:\n{s}");
+    assert!(s.contains("Timeline"), "{s}");
+    assert!(s.contains("Summary"), "{s}");
+    assert!(s.contains("cpu.user_ticks"), "{s}");
+}
+
+#[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
     let mut child = Command::new(bin())
