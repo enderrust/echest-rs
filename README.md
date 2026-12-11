@@ -1,5 +1,7 @@
 # BlackBox
 
+//i will probably never touch this again
+
 **A local-first Linux incident recorder.**
 
 BlackBox records a bounded history of system metrics and events so you can investigate what happened before, during, and after a slowdown, crash, or desktop failure.
