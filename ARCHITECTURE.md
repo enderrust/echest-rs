@@ -1,5 +1,10 @@
 # Architecture
 
+Status: implemented as described below (see PHASE_0_FINDINGS.md §8 for the
+validation evidence behind each locked decision). Code layout: one binary,
+`src/main.rs`, sections mirroring this document; split into modules only if it
+grows well past its current ~700 lines.
+
 ## Data flow
 
 ```text
@@ -28,16 +33,16 @@ This is a logical design, not a mandate to create every module up front. Split c
 Small source-specific readers for `/proc`, `/sys`, and supported desktop IPC. They convert raw OS data into typed observations and do not own database connections or presentation logic. They must tolerate process exits, permission differences, hotplug, missing sensors, malformed records, and transient I/O errors.
 
 ### Event loop and scheduler
-Start with one event loop and explicit deadlines. Use `std::time::Instant` for periodic scheduling; socket readiness may wake the loop. Missed deadlines must not create an unbounded catch-up burst. `mio` is a candidate for socket readiness, not a requirement; compare it with direct Linux polling and simpler alternatives.
+One event loop and explicit deadlines (`std::time::Instant`); Hyprland arrival wakes the loop via channel receive with a 100 ms tick. Missed deadlines reset to now+interval — no catch-up bursts (unit-tested). Implemented choice: one blocking std Unix-socket reader thread. `mio`/`poll(2)` were evaluated and rejected as unnecessary for a single socket (revisit only on measured event loss — see PHASE_0_FINDINGS.md §8).
 
 ### Bounded handoff
-The collection-to-storage path must have a fixed memory bound. Queue saturation needs an explicit policy and visible loss counters. Critical events must not be silently discarded. Avoid a generic event-bus framework until a real requirement exists.
+The collection-to-storage path has a fixed memory bound: `sync_channel` capacity 1024. Queue saturation is counted by the reader thread and persisted as `queue_overflow` events with the dropped count — never silent (stress-tested with a 20,000-event burst, PERFORMANCE.md). No generic event-bus framework.
 
 ### Storage writer
-One logical writer owns database mutations. Batch inserts to reduce transaction overhead. Decide whether it needs a dedicated thread from measurements, not assumption. Storage failures must be surfaced.
+One logical writer owns database mutations — implemented as the recorder loop itself, no dedicated writer thread (measurements showed no need). Batch inserts in transactions (WAL + synchronous=FULL). Storage failures are printed and rows are never counted as persisted.
 
 ### Analysis and CLI
-Analysis should initially be deterministic, explainable, and testable. The first interface is a small CLI for recording status, time-range queries, and report export. A TUI is a later product decision.
+Analysis is deterministic, explainable, and testable. The interface is a small CLI (`record`/`status`/`timeline`/`report`/`prune`, plus `--json` machine-readable output). A TUI was evaluated and deferred with rationale — see CHANGELOG.md, "Phase 6 interface decision".
 
 ## Time model
 
@@ -64,4 +69,4 @@ Discover the runtime socket and connect directly to the event socket. Parse only
 
 ## Concurrency and evolution
 
-Start with the fewest threads that meet correctness and responsiveness requirements. Do not add a runtime, thread pool, actor framework, or generic message bus without evidence. Prefer a simple vertical slice over speculative infrastructure.
+Start with the fewest threads that meet correctness and responsiveness requirements. Implemented: two threads total (main loop/writer + Hyprland reader). No runtime, thread pool, actor framework, or generic message bus without evidence. Prefer a simple vertical slice over speculative infrastructure.

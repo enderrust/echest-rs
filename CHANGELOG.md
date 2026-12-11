@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Cleanup pass (no behavior change): deduplicated Hyprland drain loops into one
+  `drain_events` helper, scheduler-due collection unified on `collect_if_due`,
+  shutdown insert errors now reported instead of swallowed, removed dead
+  `_unused` helper. `src/main.rs` 696 → 684 lines. `cargo fmt` was tried and
+  reverted: it inflated the file to 1,134 lines of pure reflow churn.
+- Docs refreshed to implemented decisions (`ARCHITECTURE.md`, `TECH_STACK.md`,
+  `DATA_MODEL.md` no longer describe locked choices as candidates/proposals).
+- LICENSE holder aligned to `enderrust` (same person as previous `ilovebloat`).
+
 ## 0.1.0 — prototype (2026-12-11)
 
 First working prototype (Phases 0–5 of ROADMAP.md, Phase 6/7 items closed — see below).
@@ -40,5 +53,4 @@ touching collection.
 - Sub-scan-lifetime (<2 s) processes are mostly never sampled (sampling limit).
 - True ENOSPC not simulated (no tmpfs mount); storage failures tested via
   read-only dir and `/dev/full`, same error branch.
-- LICENSE copyright holder (`ilovebloat`) differs from GitHub owner
-  (`enderrust`): fix before publishing/upstream release. Needs owner decision.
+- LICENSE holder aligned in Unreleased (above).

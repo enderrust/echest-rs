@@ -1,6 +1,8 @@
 # Technical Stack
 
-This file records candidates and validation work. A proposal is not an irreversible commitment.
+This file records candidates and validation work. Decisions are now locked for
+the prototype — see PHASE_0_FINDINGS.md §8 and DEPENDENCIES.md. A proposal is
+not an irreversible commitment, but changes need the same evidence bar.
 
 ## Language and target
 
@@ -13,7 +15,7 @@ This file records candidates and validation work. A proposal is not an irreversi
 
 Use `std::time::Instant` for scheduling and standard file APIs for `/proc` and `/sys`.
 
-`mio` is a candidate for nonblocking Hyprland Unix-socket readiness. It does not provide a timer service or thread pool; the application owns its deadline scheduler. Compare it with direct Linux `epoll` through a small system interface, `rustix`, and a standard-library-only loop if sufficient. Do not add Tokio for the initial single-process recorder unless a later requirement justifies it.
+**Chosen:** one blocking std Unix-socket reader thread feeding a bounded channel; the application owns its monotonic deadline scheduler (no catch-up bursts). `mio` was evaluated and rejected for the prototype — extra abstraction for one socket, no measured need; revisit only if event loss/wakeups become measurable. No Tokio/async runtime.
 
 ## Linux data collection
 
@@ -25,9 +27,9 @@ Implement a narrow Unix-domain-socket client and parser for the supported event 
 
 ## Persistence
 
-**Preferred baseline: SQLite**, accessed from Rust through `rusqlite` if validation supports it. SQLite provides transactions, crash recovery, indexed time-range queries, and retention/deletion without creating a bespoke database. A custom append-only format is only a benchmark comparison, not the default plan.
+**Chosen: SQLite via `rusqlite`**, WAL journal + `synchronous=FULL`, one logical writer, batched transactions. SQLite provides transactions, crash recovery, indexed time-range queries, and retention/deletion without creating a bespoke database — deliberately not reinvented in Rust (see DEPENDENCIES.md).
 
-Evaluate system SQLite versus a bundled build. Prefer system linking when supported versions and deployment expectations are acceptable; use bundled only when reproducibility or availability justifies its build and size costs.
+**Bundled build chosen** (`rusqlite` `bundled` feature) even though system SQLite 3.54.1 was present on the dev machine: `cargo build` then needs no system -dev package and the tarball is portable. Accepted cost: larger binary (2.8 MB) and slower first build. Revisit if distribution targets guarantee system libsqlite3.
 
 ## Serialization and CLI
 
@@ -44,7 +46,7 @@ Start with plain terminal output. Ratatui, graphics libraries, and GUI framework
 - GUI frameworks and graphics stacks.
 - Mandatory service integration.
 
-## Phase 0 validation
+## Phase 0 validation — done 2026-12-11 (results: PHASE_0_FINDINGS.md §8)
 
 1. Prototype socket readiness.
 2. Compare polling options for complexity, unsafe surface, binary impact, and idle behavior.

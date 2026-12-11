@@ -3,12 +3,14 @@
 ## Core entities
 
 ### Session
-One uninterrupted BlackBox run. Proposed fields:
-- `session_id`: unique identifier;
+One uninterrupted BlackBox run. Implemented fields (schema v1):
+- `id`: unique identifier (AUTOINCREMENT);
 - `started_at_unix_ns`: wall-clock start;
-- `ended_at_unix_ns`: nullable until closed;
-- minimal, explicitly selected host metadata;
-- schema version.
+- `ended_at_unix_ns`: nullable until closed (NULL = OPEN/interrupted);
+- `schema_version`: always 1 in v1 (also mirrored in `PRAGMA user_version`);
+- `dropped_samples` / `inserted_samples`: recorder accounting counters.
+
+No host metadata is stored in v1 (no hostname, username, or serials).
 
 Do not store usernames, serial numbers, or identifying host data by default.
 
@@ -18,8 +20,9 @@ A timestamped measurement with:
 - monotonic elapsed nanoseconds from the session origin;
 - wall-clock timestamp;
 - stable metric identifier;
-- numeric value and defined unit;
-- optional source-quality status.
+- numeric value (nullable) and defined unit;
+- source-quality status (`ok` / `unavailable`);
+- `labels`: bounded key=value dimensions (e.g. `pid=… starttime=…`, `dev=…`, `iface=…`).
 
 Do not encode missing/invalid readings as zero. Represent unavailable values and collection errors explicitly.
 
