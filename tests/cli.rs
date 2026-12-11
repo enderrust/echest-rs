@@ -19,8 +19,11 @@ fn record_query_report_prune() {
     assert!(r.contains("mem.available_bytes"), "{r}");
     let timeline = Command::new(bin()).args(["timeline", "--db", &db, "--limit", "20"]).output().unwrap();
     assert!(String::from_utf8_lossy(&timeline.stdout).contains("METRIC"), "timeline");
+    let size_before = std::fs::metadata(&db).unwrap().len();
     let prune = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "0"]).output().unwrap();
     assert!(String::from_utf8_lossy(&prune.stdout).contains("pruned 1"), "prune");
+    let size_after = std::fs::metadata(&db).unwrap().len();
+    assert!(size_after < size_before, "VACUUM must return freed pages: {size_before} -> {size_after}");
 }
 #[test]
 fn json_output_is_valid_shape() {
@@ -151,6 +154,39 @@ fn queries_work_while_recording() {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn sighup_shuts_down_gracefully() {
+    let db = tmp("hup");
+    let child = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "30"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = Command::new("kill").args(["-HUP", &child.id().to_string()]).status();
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "SIGHUP should flush and exit cleanly");
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout);
+    assert!(s.contains("integrity_check=ok"), "{s}");
+    assert!(!s.contains("OPEN/interrupted"), "session must be closed, got: {s}");
+}
+
+#[test]
+fn watch_renders_summary() {
+    let db = tmp("watch");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("record");
+    assert!(out.status.success());
+    let mut child = Command::new(bin())
+        .args(["watch", "--db", &db])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("watch");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("watch output");
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("BlackBox watch"), "{s}");
+    assert!(s.contains("session=1"), "{s}");
+    assert!(s.contains("cpu busy"), "{s}");
 }
 
 #[test]
