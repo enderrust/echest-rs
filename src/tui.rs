@@ -3,7 +3,7 @@
 //! already-vendored libc. Upgrade only if this stops being enough.
 
 use crate::{cpu_totals, fmt_time, label_value, latest_session, load_timeline, now_ns, open_db_readonly, peak_rates, TimelineFilter, TimelineRow};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -19,7 +19,7 @@ fn restore_terminal() {
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &m) };
     }
     let mut so = std::io::stdout();
-    let _ = write!(so, "\x1b[?25h\x1b[?1049l");
+    let _ = write!(so, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
     let _ = so.flush();
 }
 struct RawGuard;
@@ -45,7 +45,7 @@ impl RawGuard {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
         }
         let mut so = std::io::stdout();
-        write!(so, "\x1b[?1049h\x1b[?25l")?;
+        write!(so, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")?;
         so.flush()?;
         Ok(RawGuard)
     }
@@ -69,48 +69,149 @@ fn poll_readable(ms: i32) -> bool {
 
 // ---------- keys ----------
 #[derive(Debug, Clone, PartialEq)]
-enum Key { Char(char), Enter, Esc, Backspace, Tab, Up, Down, PageUp, PageDown, Home, End, CtrlC, Other }
-fn parse_keys(bytes: &[u8]) -> Vec<Key> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            3 => { out.push(Key::CtrlC); i += 1; }
-            b'\r' | b'\n' => { out.push(Key::Enter); i += 1; }
-            b'\t' => { out.push(Key::Tab); i += 1; }
-            127 | 8 => { out.push(Key::Backspace); i += 1; }
-            27 => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                    let mut j = i + 2;
-                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) { j += 1; }
-                    if j < bytes.len() {
-                        let s = std::str::from_utf8(&bytes[i + 2..=j]).unwrap_or("");
-                        out.push(match s {
-                            "A" => Key::Up, "B" => Key::Down, "H" => Key::Home, "F" => Key::End,
-                            "5~" => Key::PageUp, "6~" => Key::PageDown,
-                            "1~" | "7~" => Key::Home, "4~" | "8~" => Key::End,
-                            _ => Key::Other,
-                        });
-                        i = j + 1;
-                    } else { break; }
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b'O' && i + 2 < bytes.len() {
-                    out.push(match bytes[i + 2] { b'A' => Key::Up, b'B' => Key::Down, b'H' => Key::Home, b'F' => Key::End, _ => Key::Other });
-                    i += 3;
-                } else {
-                    out.push(Key::Esc);
-                    i += 1;
-                }
+enum Key {
+    Char(char),
+    Enter,
+    Esc,
+    Backspace,
+    Tab,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    CtrlC,
+    Mouse { code: u32, x: u16, y: u16, release: bool },
+    Other,
+}
+/// Stateful byte-stream parser: escape sequences split across reads are held
+/// until complete (a lone Esc flushes after 50ms), SGR mouse reports and
+/// modified-arrow sequences (ESC [ 1;5A etc.) are understood.
+struct InputParser {
+    buf: Vec<u8>,
+    pending_since: Option<Instant>,
+}
+impl Default for InputParser {
+    fn default() -> Self { Self::new() }
+}
+impl InputParser {
+    fn new() -> Self { Self { buf: Vec::new(), pending_since: None } }
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        loop {
+            if self.buf.is_empty() { break; }
+            match self.parse_one() {
+                Some(k) => out.push(k),
+                None => break, // incomplete sequence: wait for more bytes
             }
-            b if b < 0x20 => { out.push(Key::Other); i += 1; }
+        }
+        if self.buf.is_empty() { self.pending_since = None; }
+        else if self.pending_since.is_none() { self.pending_since = Some(Instant::now()); }
+        out
+    }
+    /// After a timeout, a lone ESC is a real Esc key; other partial junk is Other.
+    fn flush_expired(&mut self, now: Instant) -> Vec<Key> {
+        match self.pending_since {
+            Some(s) if now.duration_since(s) >= Duration::from_millis(50) && !self.buf.is_empty() => {
+                let was_lone_esc = self.buf == [27];
+                self.buf.clear();
+                self.pending_since = None;
+                vec![if was_lone_esc { Key::Esc } else { Key::Other }]
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn flush_all(&mut self) -> Vec<Key> {
+        if self.buf.is_empty() { return Vec::new(); }
+        let was_lone_esc = self.buf == [27];
+        self.buf.clear();
+        self.pending_since = None;
+        vec![if was_lone_esc { Key::Esc } else { Key::Other }]
+    }
+    /// Parse one complete key from the front of the buffer; None = need more bytes.
+    fn parse_one(&mut self) -> Option<Key> {
+        let b = *self.buf.first()?;
+        match b {
+            3 => { self.buf.drain(..1); Some(Key::CtrlC) }
+            b'\r' | b'\n' => { self.buf.drain(..1); Some(Key::Enter) }
+            b'\t' => { self.buf.drain(..1); Some(Key::Tab) }
+            127 | 8 => { self.buf.drain(..1); Some(Key::Backspace) }
+            27 => {
+                if self.buf.len() < 2 { return None; }
+                if self.buf[1] == b'[' {
+                    // SGR mouse: ESC [ < code ; x ; y M/m
+                    if self.buf.len() >= 3 && self.buf[2] == b'<' {
+                        let end = self.buf.iter().position(|&c| c == b'M' || c == b'm')?;
+                        let body = std::str::from_utf8(&self.buf[3..end]).unwrap_or("");
+                        let mut parts = body.split(';');
+                        let code: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let x: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let y: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let release = self.buf[end] == b'm';
+                        self.buf.drain(..=end);
+                        return Some(Key::Mouse { code, x, y, release });
+                    }
+                    let mut j = 2;
+                    while j < self.buf.len() && !(0x40..=0x7e).contains(&self.buf[j]) { j += 1; }
+                    if j >= self.buf.len() { return None; }
+                    let s = std::str::from_utf8(&self.buf[2..=j]).unwrap_or("").to_string();
+                    self.buf.drain(..=j);
+                    // Final byte decides; modifier params (1;5 etc.) are ignored.
+                    return Some(match s.chars().last() {
+                        Some('A') => Key::Up,
+                        Some('B') => Key::Down,
+                        Some('H') => Key::Home,
+                        Some('F') => Key::End,
+                        Some('~') => match s.as_str() {
+                            "5~" | "1;5~" => Key::PageUp,
+                            "6~" | "1;6~" => Key::PageDown,
+                            "1~" | "7~" => Key::Home,
+                            "4~" | "8~" => Key::End,
+                            _ => Key::Other,
+                        },
+                        _ => Key::Other,
+                    });
+                }
+                if self.buf[1] == b'O' {
+                    if self.buf.len() < 3 { return None; }
+                    let c = self.buf[2];
+                    self.buf.drain(..3);
+                    return Some(match c { b'A' => Key::Up, b'B' => Key::Down, b'H' => Key::Home, b'F' => Key::End, _ => Key::Other });
+                }
+                self.buf.drain(..1);
+                Some(Key::Esc)
+            }
+            b if b < 0x20 => { self.buf.drain(..1); Some(Key::Other) }
             _ => {
-                // Decode one UTF-8 char (filter text may be non-ASCII).
-                let s = String::from_utf8_lossy(&bytes[i..]);
-                let c = s.chars().next().unwrap_or('?');
-                out.push(Key::Char(c));
-                i += c.len_utf8();
+                // One UTF-8 char; incomplete trailing char waits for more bytes.
+                let s = match std::str::from_utf8(&self.buf) {
+                    Ok(s) => s.to_string(),
+                    Err(e) if e.error_len().is_none() => {
+                        // Could be valid prefix so far: decode what's valid, hold the rest.
+                        let valid = e.valid_up_to();
+                        if valid == 0 { return None; }
+                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
+                    }
+                    Err(e) => {
+                        let valid = e.valid_up_to();
+                        if valid == 0 { self.buf.drain(..1); return Some(Key::Other); }
+                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
+                    }
+                };
+                let c = s.chars().next()?;
+                let n = c.len_utf8();
+                self.buf.drain(..n);
+                Some(Key::Char(c))
             }
         }
     }
+}
+fn parse_keys(bytes: &[u8]) -> Vec<Key> {
+    let mut p = InputParser::new();
+    let mut out = p.feed(bytes);
+    out.extend(p.flush_all());
     out
 }
 
@@ -122,7 +223,7 @@ struct Summary {
     cpu_peak: Option<(f64, i64)>,      // (% busy, elapsed_ns)
     mem_min: Option<(f64, i64)>,       // (% available, elapsed_ns)
     disk_peak: Option<(String, f64, i64)>, // (dev, MB/s, elapsed_ns) write peak
-    top_proc: Option<(String, f64)>,   // (comm or labels, cpu ticks delta)
+    top_procs: Vec<(String, f64)>,   // (comm, cpu ticks delta), desc, max 3
     spark: String,
 }
 fn sparkline(rows: &[TimelineRow]) -> String {
@@ -189,8 +290,10 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
             if let Some(v) = r.value { first.entry(r.labels.clone()).or_insert(v); last.insert(r.labels.clone(), v); }
         }
     }
-    let top_proc = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).map(|(d, k)| (label_value(&k, "comm").unwrap_or("?").to_string(), d));
-    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_proc, spark: sparkline(rows) }
+    let mut deltas: Vec<(f64, String)> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
+    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
+    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, spark: sparkline(rows) }
 }
 fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
     match mode {
@@ -232,18 +335,34 @@ fn detail_lines(r: &TimelineRow) -> Vec<String> {
 }
 
 // ---------- app state ----------
-struct Loaded { session: i64, summary: Summary, rows: Vec<TimelineRow>, truncated: bool }
+struct Loaded { session: i64, session_open: bool, summary: Summary, rows: Vec<TimelineRow>, truncated: bool }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
     let session = latest_session(conn, session_want)?;
-    if session == 0 { return Ok(Loaded { session: 0, summary: summarize(&[]), rows: Vec::new(), truncated: false }); }
+    if session == 0 { return Ok(Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), truncated: false }); }
+    let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).ok().flatten().is_none();
     let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
     let summary = summarize(&summary_rows);
     let rows = load_timeline(conn, session, 50_000, filter)?;
     let truncated = rows.len() >= 50_000;
-    Ok(Loaded { session, summary, rows, truncated })
+    Ok(Loaded { session, session_open, summary, rows, truncated })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SortMode { Chrono, Name, Value }
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    timeline: (usize, usize, usize, usize), // (x, y, w, h) outer box
+    summary: (usize, usize, usize, usize),
+    detail: (usize, usize, usize, usize),
+    timeline_visible: usize,
+}
+impl Layout {
+    fn contains(rect: &(usize, usize, usize, usize), x: usize, y: usize) -> bool {
+        let (rx, ry, rw, rh) = *rect;
+        rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Normal, FilterInput, Help }
 struct App {
@@ -256,19 +375,35 @@ struct App {
     mode: Mode,
     filter_text: String,
     filter_draft: String,
+    filter_before: String,
     type_mode: TypeMode,
+    sort_mode: SortMode,
+    follow: bool,
+    detail_full: bool,
     status: String,
     auto_refresh: bool,
     last_refresh: Instant,
+    layout: Layout,
+    frame_count: u64,
+    last_click: Option<(Instant, u16, u16)>,
 }
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), type_mode: TypeMode::All, status: String::new(), auto_refresh: false, last_refresh: Instant::now() };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None };
         a.rebuild_view();
         a
     }
     fn rebuild_view(&mut self) {
         self.view = self.loaded.rows.iter().enumerate().filter(|(_, r)| row_matches(r, &self.filter_text, self.type_mode)).map(|(i, _)| i).collect();
+        match self.sort_mode {
+            SortMode::Chrono => {}
+            SortMode::Name => self.view.sort_by(|&a, &b| self.loaded.rows[a].name.cmp(&self.loaded.rows[b].name).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))),
+            SortMode::Value => self.view.sort_by(|&a, &b| {
+                let va = self.loaded.rows[a].value.unwrap_or(f64::NEG_INFINITY);
+                let vb = self.loaded.rows[b].value.unwrap_or(f64::NEG_INFINITY);
+                vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))
+            }),
+        }
         if self.selected >= self.view.len() { self.selected = self.view.len().saturating_sub(1); }
         self.clamp_scroll(usize::MAX);
     }
@@ -285,51 +420,126 @@ impl App {
             Ok(l) => {
                 self.loaded = l;
                 self.rebuild_view();
+                if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; }
                 self.status = format!("refreshed {}", fmt_time(now_ns()));
                 self.last_refresh = Instant::now();
             }
             Err(e) => { self.status = format!("refresh failed: {e}"); }
         }
     }
+    fn handle_mouse(&mut self, code: u32, x: u16, y: u16, release: bool) {
+        if release { return; }
+        let (x, y) = (x.saturating_sub(1) as usize, y.saturating_sub(1) as usize); // SGR coords are 1-based
+        let in_rect = |r: &(usize, usize, usize, usize)| Layout::contains(r, x, y);
+        if code & 64 != 0 {
+            // Wheel: bit0 = 0 up, 1 down. Over detail pane scrolls detail, else moves selection.
+            let down = code & 1 == 1;
+            if self.detail_full || in_rect(&self.layout.detail) {
+                self.detail_scroll = if down { self.detail_scroll.saturating_add(3) } else { self.detail_scroll.saturating_sub(3) };
+            } else if down {
+                self.selected = (self.selected + 3).min(self.view.len().saturating_sub(1));
+            } else {
+                self.selected = self.selected.saturating_sub(3);
+            }
+            return;
+        }
+        if code & 3 != 0 { return; } // left button only
+        // Double-click on the timeline opens fullscreen detail.
+        let now = Instant::now();
+        let is_double = matches!(self.last_click, Some((t0, px, py)) if px as usize == x && py as usize == y && now.duration_since(t0) < Duration::from_millis(400));
+        self.last_click = Some((now, x as u16, y as u16));
+        if is_double && in_rect(&self.layout.timeline) && self.selected_row().is_some() {
+            self.detail_full = true;
+            return;
+        }
+        if in_rect(&self.layout.detail) {
+            self.focus = Focus::Detail;
+            return;
+        }
+        if in_rect(&self.layout.timeline) {
+            self.focus = Focus::Timeline;
+            let (_, ty, tw, _) = self.layout.timeline;
+            let data_top = ty + 1; // below the box top border
+            let visible = self.layout.timeline_visible.max(1);
+            // Scrollbar: last inner column. Click jumps proportionally.
+            if x == tw.saturating_sub(2) + self.layout.timeline.0 && self.view.len() > visible && y >= data_top {
+                let frac = (y - data_top) as f64 / (visible.saturating_sub(1).max(1) as f64);
+                self.selected = ((frac * (self.view.len() - 1) as f64) as usize).min(self.view.len().saturating_sub(1));
+                return;
+            }
+            if y >= data_top {
+                let idx = self.scroll + (y - data_top);
+                if idx < self.view.len() { self.selected = idx; }
+            }
+        }
+    }
     fn handle_key(&mut self, k: Key) -> bool {
         // returns true to quit
+        if let Key::Mouse { code, x, y, release } = k {
+            if self.mode != Mode::FilterInput { self.handle_mouse(code, x, y, release); }
+            return false;
+        }
         match self.mode {
             Mode::FilterInput => match k {
-                Key::Enter => { self.filter_text = self.filter_draft.clone(); self.mode = Mode::Normal; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
-                Key::Esc => { self.mode = Mode::Normal; }
-                Key::Backspace => { self.filter_draft.pop(); }
+                Key::Enter => { self.mode = Mode::Normal; }
+                Key::Esc => { self.filter_text = self.filter_before.clone(); self.mode = Mode::Normal; self.rebuild_view(); }
+                Key::Backspace => { self.filter_draft.pop(); self.filter_text = self.filter_draft.clone(); self.rebuild_view(); }
                 Key::CtrlC => return true,
-                Key::Char(c) => self.filter_draft.push(c),
+                Key::Char(c) => { self.filter_draft.push(c); self.filter_text = self.filter_draft.clone(); self.rebuild_view(); }
                 _ => {}
             },
             Mode::Help => match k {
-                Key::Esc | Key::Char('?') | Key::Char('q') => { if k == Key::Char('q') { return true; } self.mode = Mode::Normal; }
+                Key::Esc | Key::Char('?') => { self.mode = Mode::Normal; }
+                Key::Char('q') => return true,
                 Key::CtrlC => return true,
                 _ => {}
             },
-            Mode::Normal => match k {
-                Key::CtrlC | Key::Char('q') => return true,
-                Key::Esc => return true,
-                Key::Char('?') => self.mode = Mode::Help,
-                Key::Char('/') => { self.mode = Mode::FilterInput; self.filter_draft = self.filter_text.clone(); }
-                Key::Tab => { self.focus = match self.focus { Focus::Timeline => Focus::Detail, Focus::Detail => Focus::Timeline }; }
-                Key::Char('m') => { self.type_mode = if self.type_mode == TypeMode::Metrics { TypeMode::All } else { TypeMode::Metrics }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
-                Key::Char('e') => { self.type_mode = if self.type_mode == TypeMode::Events { TypeMode::All } else { TypeMode::Events }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
-                Key::Char('a') => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
-                Key::Char('r') => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
-                Key::Down | Key::Char('j') => {
-                    if self.focus == Focus::Detail { self.detail_scroll = self.detail_scroll.saturating_add(1); }
-                    else if self.selected + 1 < self.view.len() { self.selected += 1; }
+            Mode::Normal => {
+                if self.detail_full {
+                    match k {
+                        Key::Esc | Key::Enter | Key::Char('q') => { self.detail_full = false; }
+                        Key::CtrlC => return true,
+                        Key::Down | Key::Char('j') | Key::Char('s') => { self.detail_scroll = self.detail_scroll.saturating_add(1); }
+                        Key::Up | Key::Char('k') | Key::Char('w') => { self.detail_scroll = self.detail_scroll.saturating_sub(1); }
+                        Key::PageDown => { self.detail_scroll = self.detail_scroll.saturating_add(10); }
+                        Key::PageUp => { self.detail_scroll = self.detail_scroll.saturating_sub(10); }
+                        _ => {}
+                    }
+                    return false;
                 }
-                Key::Up | Key::Char('k') => {
-                    if self.focus == Focus::Detail { self.detail_scroll = self.detail_scroll.saturating_sub(1); }
-                    else { self.selected = self.selected.saturating_sub(1); }
+                match k {
+                    Key::CtrlC | Key::Char('q') => return true,
+                    Key::Esc => return true,
+                    Key::Char('?') => self.mode = Mode::Help,
+                    Key::Enter => { if self.selected_row().is_some() { self.detail_full = true; self.detail_scroll = 0; } }
+                    Key::Char('/') => { self.mode = Mode::FilterInput; self.filter_draft = self.filter_text.clone(); self.filter_before = self.filter_text.clone(); }
+                    Key::Tab => { self.focus = match self.focus { Focus::Timeline => Focus::Detail, Focus::Detail => Focus::Timeline }; }
+                    Key::Char('l') | Key::Char('d') => { self.focus = Focus::Detail; }
+                    Key::Char('h') | Key::Char('a') => { self.focus = Focus::Timeline; }
+                    Key::Char('m') => { self.type_mode = if self.type_mode == TypeMode::Metrics { TypeMode::All } else { TypeMode::Metrics }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
+                    Key::Char('e') => { self.type_mode = if self.type_mode == TypeMode::Events { TypeMode::All } else { TypeMode::Events }; self.selected = 0; self.scroll = 0; self.rebuild_view(); }
+                    Key::Char('o') => {
+                        self.sort_mode = match self.sort_mode { SortMode::Chrono => SortMode::Name, SortMode::Name => SortMode::Value, SortMode::Value => SortMode::Chrono };
+                        self.status = format!("sort: {:?}", self.sort_mode);
+                        self.rebuild_view();
+                    }
+                    Key::Char('f') => { self.follow = !self.follow; self.status = format!("follow {}", if self.follow { "on" } else { "off" }); if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; } }
+                    Key::Char('A') => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
+                    Key::Char('r') => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
+                    Key::Down | Key::Char('j') | Key::Char('s') => {
+                        if self.focus == Focus::Detail { self.detail_scroll = self.detail_scroll.saturating_add(1); }
+                        else if self.selected + 1 < self.view.len() { self.selected += 1; }
+                    }
+                    Key::Up | Key::Char('k') | Key::Char('w') => {
+                        if self.focus == Focus::Detail { self.detail_scroll = self.detail_scroll.saturating_sub(1); }
+                        else { self.selected = self.selected.saturating_sub(1); }
+                    }
+                    Key::PageDown => { self.selected = (self.selected + 20).min(self.view.len().saturating_sub(1)); }
+                    Key::PageUp => { self.selected = self.selected.saturating_sub(20); }
+                    Key::Home | Key::Char('g') => { self.selected = 0; self.detail_scroll = 0; }
+                    Key::End | Key::Char('G') => { self.selected = self.view.len().saturating_sub(1); }
+                    _ => {}
                 }
-                Key::PageDown => { self.selected = (self.selected + 20).min(self.view.len().saturating_sub(1)); }
-                Key::PageUp => { self.selected = self.selected.saturating_sub(20); }
-                Key::Home | Key::Char('g') => { self.selected = 0; self.detail_scroll = 0; }
-                Key::End | Key::Char('G') => { self.selected = self.view.len().saturating_sub(1); }
-                _ => {}
             },
         }
         false
@@ -343,123 +553,201 @@ fn trunc(s: &str, w: usize) -> String {
     out
 }
 const HELP_LINES: &[&str] = &[
-    "BlackBox TUI — keys",
+    "Navigation",
+    "  j / k, s / w, ↑ / ↓    move selection (detail pane when focused)",
+    "  PgUp / PgDn            jump 20 rows        g / G   first / last",
+    "  mouse                  wheel scrolls · click selects row / focuses pane",
+    "                         click scrollbar jumps · double-click = detail",
+    "Modes & filters",
+    "  /                      live filter as you type (Enter keep, Esc revert)",
+    "  m / e                  metrics only / events only (toggle)",
+    "  o                      sort: chrono -> name -> value (cycle)",
+    "  f                      follow newest rows on refresh",
+    "  Tab / h / l / a / d    focus timeline <-> detail panes",
+    "  Enter                  fullscreen detail (Esc/Enter/q closes)",
+    "  r                      refresh now        A   auto-refresh 2s (toggle)",
+    "  ?                      this help          q / Esc / Ctrl-C   quit",
     "",
-    "  q / Esc / Ctrl-C     quit",
-    "  j / k, ↑ / ↓         move selection (detail pane when focused)",
-    "  PgUp / PgDn          jump 20 rows",
-    "  g / G                first / last row",
-    "  Tab                  switch focus: timeline <-> detail",
-    "  /                    filter input (type, Enter apply, Esc cancel)",
-    "  m                    metrics only (toggle)",
-    "  e                    events only (toggle)",
-    "  r                    refresh now (reload from DB)",
-    "  a                    auto-refresh every 2s (toggle)",
-    "  ?                    this help",
-    "",
-    "Filters --since/--until/--metric/--kind from the CLI apply at load.",
-    "Summary numbers are derived from the loaded rows (cap 50000).",
+    "--since/--until/--metric/--kind CLI filters apply at load; lists cap at 50000 rows.",
 ];
-fn render(app: &mut App, width: usize, height: usize) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let title = format!("BlackBox TUI  session={}  rows={}/{}  {}s  {}", app.loaded.session,
-        app.view.len(), app.loaded.rows.len(), app.loaded.summary.duration_s as i64,
-        if app.loaded.truncated { "(list capped at 50000)" } else { "" });
-    lines.push(trunc(&title, width));
-    let body_h = height.saturating_sub(3).max(1);
-    if app.mode == Mode::Help {
-        for (i, l) in HELP_LINES.iter().enumerate() {
-            if i >= body_h { break; }
-            lines.push(trunc(l, width));
-        }
-        while lines.len() < 1 + body_h { lines.push(trunc("", width)); }
-    } else if width >= 90 {
-        let left_w = width * 62 / 100;
-        let right_w = width.saturating_sub(left_w + 1);
-        let timeline = timeline_lines(app, left_w, body_h);
-        let right = right_lines(app, right_w, body_h);
-        for i in 0..body_h {
-            let l = timeline.get(i).cloned().unwrap_or_else(|| " ".repeat(left_w));
-            let r = right.get(i).cloned().unwrap_or_else(|| " ".repeat(right_w));
-            lines.push(format!("{l}│{r}"));
-        }
+fn family_color(r: &TimelineRow) -> &'static str {
+    if !r.is_metric {
+        return "\x1b[37m"; // events: white
+    }
+    if r.name.starts_with("cpu.") {
+        "\x1b[33m" // yellow
+    } else if r.name.starts_with("mem.") {
+        "\x1b[36m" // cyan
+    } else if r.name.starts_with("disk.") {
+        "\x1b[35m" // magenta
+    } else if r.name.starts_with("process.") {
+        "\x1b[32m" // green
+    } else if r.name.starts_with("net.") {
+        "\x1b[34m" // blue
     } else {
-        // Stacked: timeline gets most rows, summary compressed below.
-        let tl_h = body_h.saturating_sub(6).max(1);
-        lines.extend(timeline_lines(app, width, tl_h));
-        lines.extend(right_lines(app, width, body_h - tl_h));
-        while lines.len() < 1 + body_h { lines.push(trunc("", width)); }
+        "\x1b[90m" // thermal/battery/etc: dim
     }
-    // Status bar (inverse video).
-    let mode_s = match app.mode {
-        Mode::FilterInput => format!("/{}█  (Enter apply · Esc cancel)", app.filter_draft),
-        Mode::Help => "? help · Esc close".to_string(),
-        Mode::Normal => format!("q quit · ? help · / filter {:?} · m/e type{} · r refresh · a auto{} · Tab focus:{:?}",
-            app.filter_text, match app.type_mode { TypeMode::All => "", TypeMode::Metrics => "=metrics", TypeMode::Events => "=events" },
-            if app.auto_refresh { ":on" } else { ":off" }, app.focus),
-    };
-    let status = if app.status.is_empty() { mode_s } else { format!("{}   ({})", mode_s, app.status) };
-    lines.push(format!("\x1b[7m{}\x1b[0m", trunc(&status, width)));
-    // Home + clear-to-eol per line.
-    let mut frame = String::from("\x1b[H");
-    for (i, l) in lines.iter().enumerate() {
-        if i > 0 { frame.push('\n'); }
-        frame.push_str(l);
-        frame.push_str("\x1b[K");
-    }
-    frame.push_str("\x1b[J");
-    frame
 }
-fn timeline_lines(app: &mut App, w: usize, h: usize) -> Vec<String> {
-    app.clamp_scroll(h);
-    let mut out: Vec<String> = Vec::new();
-    out.push(trunc(&format!("Timeline ({})", if app.focus == Focus::Timeline { "◉" } else { "○" }), w));
-    if app.loaded.rows.is_empty() {
-        out.push(trunc("no rows in this session", w));
-        return out;
+fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool) -> String {
+    let base = if selected { "\x1b[1;7m" } else { family_color(row) };
+    if needle_lower.is_empty() {
+        return format!("{base}{plain}\x1b[0m");
     }
-    if app.view.is_empty() {
-        out.push(trunc("no rows match filter", w));
-        return out;
+    // ASCII-insensitive search: to_ascii_lowercase preserves byte positions.
+    if let Some(idx) = plain.to_ascii_lowercase().find(needle_lower) {
+        let (before, rest) = plain.split_at(idx);
+        let (matched, after) = rest.split_at(needle_lower.len());
+        format!("{base}{before}\x1b[1;33;7m{matched}\x1b[0m{base}{after}\x1b[0m")
+    } else {
+        format!("{base}{plain}\x1b[0m")
     }
-    for vi in app.scroll..(app.scroll + h.saturating_sub(1)).min(app.view.len()) {
-        let r = &app.loaded.rows[app.view[vi]];
-        let marker = if vi == app.selected { "▶" } else { " " };
-        let line = format!("{marker}+{:>7}.{:<03} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, row_text(r));
-        let line = trunc(&line, w);
-        if vi == app.selected {
-            out.push(format!("\x1b[1;7m{line}\x1b[0m"));
-        } else {
-            out.push(line);
+}
+fn gauge(pct: f64, w: usize) -> String {
+    let filled = ((pct / 100.0) * w as f64).round().clamp(0.0, w as f64) as usize;
+    "█".repeat(filled) + &"░".repeat(w - filled)
+}
+fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool) -> Vec<String> {
+    if w == 0 || h == 0 { return Vec::new(); }
+    let border = if focused { "\x1b[1;36m" } else { "\x1b[90m" };
+    let inner = w.saturating_sub(2);
+    let mut top = format!("╭─ {title} ");
+    while top.chars().count() < w - 1 { top.push('─'); }
+    top.push('╮');
+    let mut lines = vec![format!("{border}{top}\x1b[0m")];
+    if h >= 2 {
+        for i in 0..h - 2 {
+            let c = content.get(i).cloned().unwrap_or_else(|| " ".repeat(inner));
+            lines.push(format!("{border}│\x1b[0m{c}{border}│\x1b[0m"));
         }
+        lines.push(format!("{border}╰{}╯\x1b[0m", "─".repeat(inner)));
     }
-    out
+    lines
 }
-fn right_lines(app: &App, w: usize, h: usize) -> Vec<String> {
-    let mut out: Vec<String> = vec![trunc("Summary", w)];
+fn summary_content(app: &App, w: usize) -> Vec<String> {
     let s = &app.loaded.summary;
+    let mut out: Vec<String> = Vec::new();
     if let Some((p, el)) = s.cpu_peak { out.push(trunc(&format!("cpu peak {:.1}% busy at +{}s", p, el / 1_000_000_000), w)); }
     if !s.spark.is_empty() {
         let spark_w = w.saturating_sub(5);
         let spark: String = s.spark.chars().rev().take(spark_w).collect::<String>().chars().rev().collect();
         out.push(trunc(&format!("cpu {spark}"), w));
     }
-    if let Some((m, el)) = s.mem_min { out.push(trunc(&format!("mem avail min {:.1}% at +{}s", m, el / 1_000_000_000), w)); }
-    if let Some((dev, rate, el)) = &s.disk_peak { out.push(trunc(&format!("disk write peak {:.1} MB/s ({dev}) at +{}s", rate, el / 1_000_000_000), w)); }
-    if let Some((comm, d)) = &s.top_proc { out.push(trunc(&format!("top cpu: {comm} +{d:.0} ticks"), w)); }
-    out.push(trunc("───", w));
-    out.push(trunc(&format!("Detail ({})", if app.focus == Focus::Detail { "◉" } else { "○" }), w));
-    if let Some(r) = app.selected_row() {
-        for l in detail_lines(r).iter().skip(app.detail_scroll) {
-            if out.len() >= h { break; }
-            out.push(trunc(l, w));
+    if let Some((m, el)) = s.mem_min {
+        out.push(trunc(&format!("mem {} {:.1}% at +{}s", gauge(m, 10), m, el / 1_000_000_000), w));
+    }
+    if let Some((dev, rate, el)) = &s.disk_peak { out.push(trunc(&format!("disk write {:.1} MB/s ({dev}) at +{}s", rate, el / 1_000_000_000), w)); }
+    if !s.top_procs.is_empty() {
+        out.push(trunc("top cpu:", w));
+        let maxd = s.top_procs[0].1.max(1.0);
+        for (comm, d) in s.top_procs.iter().take(3) {
+            let bar = gauge(d / maxd * 100.0, 10);
+            out.push(trunc(&format!(" {comm} {bar} +{d:.0}"), w));
+        }
+    }
+    out
+}
+fn detail_content(app: &App, w: usize) -> Vec<String> {
+    app.selected_row().map(|r| detail_lines(r).iter().skip(app.detail_scroll).map(|l| trunc(l, w)).collect()).unwrap_or_else(|| vec![trunc("(no selection)", w)])
+}
+fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
+    app.layout.timeline_visible = h;
+    app.clamp_scroll(h);
+    if h == 0 || w == 0 { return Vec::new(); }
+    if app.loaded.rows.is_empty() { return vec![trunc("no rows in this session", w)]; }
+    if app.view.is_empty() { return vec![trunc("no rows match filter", w)]; }
+    let need_bar = app.view.len() > h;
+    let text_w = if need_bar { w.saturating_sub(1) } else { w };
+    let thumb_len = if need_bar { (h * h / app.view.len()).max(1) } else { 0 };
+    let thumb_start = if need_bar { app.scroll * h / app.view.len() } else { 0 };
+    let needle = app.filter_text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (row_i, vi) in (app.scroll..(app.scroll + h).min(app.view.len())).enumerate() {
+        let r = &app.loaded.rows[app.view[vi]];
+        let plain = format!("{}+{:>7}.{:<03} {}", if vi == app.selected { "▶" } else { " " },
+            r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, row_text(r));
+        let mut line = trunc(&plain, text_w);
+        if need_bar {
+            let pos = app.scroll + row_i;
+            line.push(if pos >= thumb_start && pos < thumb_start + thumb_len { '█' } else { '░' });
+        }
+        out.push(colorize_row(&line, r, &needle, vi == app.selected));
+    }
+    out
+}
+fn render(app: &mut App, width: usize, height: usize) -> String {
+    app.frame_count += 1;
+    let live = app.loaded.session_open;
+    let dot = if live && (app.frame_count / 2).is_multiple_of(2) { "●" } else { "○" };
+    let header_plain = trunc(&format!("▟█▛ BLACKBOX session={} {dot} {} · rows={}/{} · {}s{}",
+        app.loaded.session, if live { "live" } else { "ended" }, app.view.len(), app.loaded.rows.len(),
+        app.loaded.summary.duration_s as i64, if app.loaded.truncated { " · capped@50k" } else { "" }), width);
+    let mut hchars = header_plain.chars();
+    let logo: String = hchars.by_ref().take(12).collect();
+    let rest: String = hchars.collect();
+    let mut lines: Vec<String> = vec![format!("\x1b[1;36m{logo}\x1b[0m{rest}")];
+    let body_h = height.saturating_sub(3).max(1);
+    if app.mode == Mode::Help {
+        let content: Vec<String> = HELP_LINES.iter().map(|l| trunc(l, width.saturating_sub(2))).collect();
+        app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
+        lines.extend(box_frame("Help", &content, width, body_h, false));
+    } else if app.detail_full {
+        let content = detail_content(app, width.saturating_sub(2));
+        app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
+        lines.extend(box_frame("Detail — Enter/Esc/q closes", &content, width, body_h, true));
+    } else if width >= 90 {
+        let left_w = width * 62 / 100;
+        let right_w = width.saturating_sub(left_w);
+        let summary_plain = summary_content(app, right_w.saturating_sub(2));
+        let summary_h = (summary_plain.len() + 2).clamp(body_h / 3, body_h.saturating_sub(3).max(body_h / 3));
+        let detail_h = body_h.saturating_sub(summary_h).max(1);
+        app.layout.timeline = (0, 1, left_w, body_h);
+        app.layout.summary = (left_w, 1, right_w, summary_h);
+        app.layout.detail = (left_w, 1 + summary_h, right_w, detail_h);
+        let tl = timeline_content(app, left_w.saturating_sub(2), body_h.saturating_sub(2));
+        let left_lines = box_frame("Timeline", &tl, left_w, body_h, app.focus == Focus::Timeline);
+        let sum_lines = box_frame("Summary", &summary_plain, right_w, summary_h, false);
+        let det_content = detail_content(app, right_w.saturating_sub(2));
+        let det_lines = box_frame("Detail", &det_content, right_w, detail_h, app.focus == Focus::Detail);
+        let right_lines: Vec<String> = sum_lines.into_iter().chain(det_lines).collect();
+        for i in 0..body_h {
+            let l = left_lines.get(i).cloned().unwrap_or_else(|| " ".repeat(left_w));
+            let r = right_lines.get(i).cloned().unwrap_or_default();
+            lines.push(format!("{l}{r}"));
         }
     } else {
-        out.push(trunc("(no selection)", w));
+        let tl_h = if body_h > 10 { body_h - 8 } else { (body_h / 2).max(1) };
+        let bottom_h = body_h.saturating_sub(tl_h).max(1);
+        app.layout.timeline = (0, 1, width, tl_h);
+        app.layout.summary = (0, 1 + tl_h, width, bottom_h);
+        app.layout.detail = (0, 1 + tl_h, width, bottom_h);
+        let tl = timeline_content(app, width.saturating_sub(2), tl_h.saturating_sub(2));
+        lines.extend(box_frame("Timeline", &tl, width, tl_h, app.focus == Focus::Timeline));
+        let mut combined = summary_content(app, width.saturating_sub(2));
+        combined.push(trunc("───", width.saturating_sub(2)));
+        combined.extend(detail_content(app, width.saturating_sub(2)));
+        lines.extend(box_frame("Summary + Detail", &combined, width, bottom_h, app.focus == Focus::Detail));
     }
-    out.truncate(h);
-    while out.len() < h { out.push(trunc("", w)); }
-    out
+    let mode_s = match app.mode {
+        Mode::FilterInput => format!("/{}█  (live · Enter keep · Esc revert)", app.filter_draft),
+        Mode::Help => "? help · Esc close".to_string(),
+        Mode::Normal => format!("q quit · ? help · /filter{:?} · m/e type{} · o sort:{:?} · f follow:{} · Tab focus:{:?} · A auto:{} · wheel+click ok",
+            app.filter_text,
+            match app.type_mode { TypeMode::All => "all", TypeMode::Metrics => "=metrics only", TypeMode::Events => "=events only" },
+            app.sort_mode, if app.follow { "on" } else { "off" }, app.focus, if app.auto_refresh { "on" } else { "off" }),
+    };
+    let status = if app.status.is_empty() { mode_s } else { format!("{}   ({})", mode_s, app.status) };
+    lines.push(format!("\x1b[7m{}\x1b[0m", trunc(&status, width)));
+    while lines.len() < height.max(1) {
+        lines.insert(lines.len() - 1, String::new());
+    }
+    let mut frame = String::from("\x1b[H");
+    for (i, l) in lines.iter().take(height.max(1)).enumerate() {
+        if i > 0 { frame.push('\n'); }
+        frame.push_str(l);
+        frame.push_str("\x1b[K");
+    }
+    frame.push_str("\x1b[J");
+    frame
 }
 
 pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
@@ -469,6 +757,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
     let _guard = RawGuard::enable()?;
     let mut app = App::new(loaded);
     let mut stdin = std::io::stdin();
+    let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
@@ -498,12 +787,15 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             match stdin.read(&mut buf) {
                 Ok(0) => break, // EOF (pty closed)
                 Ok(n) => {
-                    for k in parse_keys(&buf[..n]) {
+                    for k in parser.feed(&buf[..n]) {
                         if app.handle_key(k) { quit = true; break; }
                     }
                 }
                 Err(_) => break,
             }
+        }
+        for k in parser.flush_expired(Instant::now()) {
+            if app.handle_key(k) { quit = true; break; }
         }
         if quit || STOP.load(Ordering::SeqCst) { break; }
         if app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2) {
@@ -541,6 +833,45 @@ mod tests {
         assert_eq!(parse_keys(b"\x1b[H\x1b[F"), vec![Key::Home, Key::End]);
         assert_eq!(parse_keys(b"\x1b[Z"), vec![Key::Other]); // shift-tab: unhandled, not a crash
         assert_eq!(parse_keys(b"/cpu\x7f"), vec![Key::Char('/'), Key::Char('c'), Key::Char('p'), Key::Char('u'), Key::Backspace]);
+    }
+    #[test]
+    fn parser_handles_split_sequences() {
+        let mut p = InputParser::new();
+        assert!(p.feed(b"\x1b").is_empty()); // lone ESC held, not yet a key
+        assert_eq!(p.feed(b"[B"), vec![Key::Down]); // completes the arrow
+        let mut p = InputParser::new();
+        assert!(p.feed(b"\x1b[").is_empty());
+        assert!(p.feed(&[1; 0]).is_empty());
+        assert_eq!(p.feed(b"5~"), vec![Key::PageUp]);
+        // Lone Esc flushes after timeout.
+        let mut p = InputParser::new();
+        assert!(p.feed(&[27]).is_empty());
+        assert_eq!(p.flush_expired(Instant::now() + Duration::from_millis(60)), vec![Key::Esc]);
+    }
+    #[test]
+    fn parser_handles_mouse_and_modifiers() {
+        assert_eq!(parse_keys(b"\x1b[<65;10;5M"), vec![Key::Mouse { code: 65, x: 10, y: 5, release: false }]);
+        assert_eq!(parse_keys(b"\x1b[<0;3;2m"), vec![Key::Mouse { code: 0, x: 3, y: 2, release: true }]);
+        assert_eq!(parse_keys(b"\x1b[1;5A"), vec![Key::Up]); // ctrl+up
+        assert_eq!(parse_keys(b"\x1bOA"), vec![Key::Up]); // SS3 arrow
+    }
+    #[test]
+    fn sort_modes_reorder() {
+        let rows = vec![
+            mrow(0, "cpu.user_ticks", 10.0),
+            mrow(1, "mem.available_bytes", 99.0),
+            mrow(2, "cpu.user_ticks", 5.0),
+        ];
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, truncated: false };
+        let mut app = App::new(loaded);
+        app.sort_mode = SortMode::Name;
+        app.rebuild_view();
+        let names: Vec<&str> = app.view.iter().map(|&i| app.loaded.rows[i].name.as_str()).collect();
+        assert_eq!(names, vec!["cpu.user_ticks", "cpu.user_ticks", "mem.available_bytes"]);
+        app.sort_mode = SortMode::Value;
+        app.rebuild_view();
+        let vals: Vec<f64> = app.view.iter().map(|&i| app.loaded.rows[i].value.unwrap()).collect();
+        assert_eq!(vals, vec![99.0, 10.0, 5.0]);
     }
     #[test]
     fn sparkline_scales() {
