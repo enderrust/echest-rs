@@ -15,8 +15,7 @@ simulated-incident diagnosis exercises (one blind subagent per round).
 ## Current state
 
 Working prototype, roadmap complete (Phases 0–7, 50/50 in `ROADMAP.md`),
-tagged `v0.1.0` locally at `f38e4fc` — note: 3 commits landed after that tag,
-so retag/rebuild before any release.
+tagged `v0.1.1` locally at HEAD (earlier `v0.1.0` at `f38e4fc` is superseded).
 
 Local commits on `docs/foundation-spec` (oldest → newest):
 
@@ -28,8 +27,10 @@ Local commits on `docs/foundation-spec` (oldest → newest):
 | `bf8b427` | Perf: process rows emitted only on change (~97% steady-state row cut) |
 | `7a93d06` | Audit fixes: prune guard, chmod fix, flock single-instance, timeline LIMIT, guest double-count, 8 KB Hyprland line cap, clippy clean |
 | `8ed6b88` | UX: timeline `--since/--until/--metric/--kind` filters, `process_snapshot` event, report CPU flag threshold 90% → 50% |
+| `dd12182` | Daily-driver: auto-retention, deadline-aligned idle tick, report disk/memory peaks, systemd unit, compositor-restart test |
+| HEAD | Read-only query opens, `comm=` in process labels + named top processes, memory/disk report flags, lazy timeline text; version 0.1.1 (see `git log`) |
 
-Test status at HEAD: 9 unit + 7 integration + 3 stress tests pass, clippy clean.
+Test status at HEAD: 12 unit + 9 integration + 4 stress tests pass, clippy clean.
 
 ## Build / run / test
 
@@ -102,9 +103,9 @@ recovery), each diagnosed blind by a fresh subagent allowed only
    move `v0.1.0` tag or bump, fold CHANGELOG "Unreleased", create GitHub
    Release. Then — only on owner's explicit go — push and merge
    `docs/foundation-spec` → `main`, fix repo description/name.
-2. **Report symmetry — partially done:** timestamped memory minimum and
-   per-device peak disk rates added. Still missing: threshold *flags* for
-   memory/disk (rates are printed as numbers to interpret).
+2. **Report symmetry — done:** timestamped memory minimum, per-device peak
+   disk rates, `comm=` labels with named top processes, and FLAG lines for
+   memory <10% available and disk intervals >100 MB/s.
 3. **Top-process list lacks `comm`:** labels are pid+starttime only; snapshot
    processes have no comm anywhere. Joining the nearest start/snapshot event
    would name culprits inline. (Kernel comm is also truncated to 15 chars.)

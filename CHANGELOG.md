@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-11
 
 ### Changed
 
+- Query commands (`status`/`timeline`/`report`) now open the DB read-only:
+  no DDL, no file creation (missing DB is an error), safe to run against a
+  live recording. Process metric labels now carry `comm=` so report's
+  top-process list names processes (including snapshot/baseline ones);
+  report flags memory-available <10% and disk intervals >100 MB/s alongside
+  the CPU >50% flags. Timeline JSON no longer pays for unused text formatting.
 - Daily-driver pass: `record --keep-sessions N` auto-prunes older sessions on
   startup (bounds storage); main-loop idle sleep now aligns to the next
   collector deadline instead of a flat 100 ms tick (≤~1 wakeup/s idle);

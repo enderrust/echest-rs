@@ -1,12 +1,6 @@
+mod common;
+use common::{bin, tmp};
 use std::process::{Command, Stdio};
-fn bin() -> &'static str { env!("CARGO_BIN_EXE_blackbox") }
-fn tmp(name: &str) -> String {
-    let p = std::env::temp_dir().join(format!("blackbox-test-{}-{name}.db", std::process::id()));
-    let _ = std::fs::remove_file(&p);
-    let _ = std::fs::remove_file(p.with_extension("db-wal"));
-    let _ = std::fs::remove_file(p.with_extension("db-shm"));
-    p.to_string_lossy().into_owned()
-}
 #[test]
 fn record_query_report_prune() {
     let db = tmp("main");
@@ -65,7 +59,12 @@ fn existing_dir_untouched_and_db_private() {
     let db = dir.join("bb.db").to_string_lossy().into_owned();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let out = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    // status is read-only now: missing DB is an error, never silently created.
+    let missing = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("database not found"));
+    assert!(!std::path::Path::new(&db).exists(), "read-only status must not create the DB");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755, "pre-existing dir must not be chmodded");
     assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600, "db file must be private");
@@ -139,6 +138,21 @@ fn record_auto_retention_prunes_old_sessions() {
     assert!(s.contains("session=4") && s.contains("session=3"), "{s}");
     assert!(!s.contains("session=1 "), "{s}");
 }
+#[test]
+fn queries_work_while_recording() {
+    let db = tmp("concurrent-read");
+    let mut child = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "15"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    for cmd in ["status", "timeline", "report"] {
+        let out = Command::new(bin()).args([cmd, "--db", &db]).output().unwrap();
+        assert!(out.status.success(), "{cmd} during recording: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
