@@ -1271,7 +1271,7 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
     // Pulse animation frames (borrowed idea from design prototype).
     const PULSE: [&str; 8] = ["○", "◔", "◑", "◕", "●", "◕", "◑", "◔"];
     let dot = if live { PULSE[((app.frame_count / 2) % 8) as usize] } else { "○" };
-    let header_plain = trunc(&format!("▟█▛ BLACKBOX session={} {dot} {} · rows={}/{} · {}s{}",
+    let header_plain = trunc(&format!("▟█▛ ECHEST session={} {dot} {} · rows={}/{} · {}s{}",
         app.loaded.session, if live { "live" } else { "ended" }, app.view.len(), app.loaded.rows.len(),
         app.loaded.summary.duration_s as i64, if app.loaded.truncated { " · capped@50k" } else { "" }), width);
     let mut lines: Vec<String> = vec![gradient_text(&header_plain, width, (app.frame_count / 2) as usize, &theme)];

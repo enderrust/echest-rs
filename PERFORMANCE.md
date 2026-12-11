@@ -2,7 +2,7 @@
 
 ## Philosophy
 
-BlackBox must be quiet when idle and predictable under load. Claims must come from repeatable measurements on documented hardware/workloads. Do not set arbitrary RAM, CPU, or binary-size promises before a working vertical slice exists.
+Echest must be quiet when idle and predictable under load. Claims must come from repeatable measurements on documented hardware/workloads. Do not set arbitrary RAM, CPU, or binary-size promises before a working vertical slice exists.
 
 ## Measurements
 

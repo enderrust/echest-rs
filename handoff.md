@@ -1,4 +1,4 @@
-# BlackBox (echest-rs) — Handoff
+# Echest (echest-rs) — Handoff
 
 Last updated: 2026-12-11. Written after the cleanup/audit passes and two
 simulated-incident diagnosis exercises (one blind subagent per round).
@@ -8,7 +8,7 @@ simulated-incident diagnosis exercises (one blind subagent per round).
 - **Do NOT push to GitHub until the owner explicitly says so.** All work below is
   local commits on branch `docs/foundation-spec` (ahead of origin). Remote `main`
   is still the original stub (README + LICENSE only).
-- Repo name is `echest-rs`; the project/product is "BlackBox". GitHub repo
+- Repo name is `echest-rs`; the project/product is "Echest". GitHub repo
   description still says "Something." — rename/description decision is the owner's.
 - `LICENSE` holder is `enderrust` (same person as the previous `ilovebloat`).
 
@@ -36,14 +36,14 @@ Test status at HEAD: 12 unit + 11 integration + 6 stress tests pass, clippy clea
 
 ```sh
 cargo build --release
-./target/release/blackbox record [--db PATH] [--seconds N]   # default DB: ~/.local/share/blackbox/blackbox.db
-./target/release/blackbox status   [--db PATH] [--json]
-./target/release/blackbox timeline [--db PATH] [--session ID] [--limit N] [--json]
+./target/release/echest record [--db PATH] [--seconds N]   # default DB: ~/.local/share/echest/echest.db
+./target/release/echest status   [--db PATH] [--json]
+./target/release/echest timeline [--db PATH] [--session ID] [--limit N] [--json]
                                    [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]
-./target/release/blackbox report   [--db PATH] [--session ID]
-./target/release/blackbox prune    [--db PATH] --keep-sessions N   # flag REQUIRED, by design
+./target/release/echest report   [--db PATH] [--session ID]
+./target/release/echest prune    [--db PATH] --keep-sessions N   # flag REQUIRED, by design
 cargo test                  # unit + integration + stress (stress takes ~10s)
-./scripts/package.sh        # reproducible dist/blackbox-0.1.0-x86_64-linux.tar.gz + .sha256
+./scripts/package.sh        # reproducible dist/echest-0.1.0-x86_64-linux.tar.gz + .sha256
 ```
 
 ## How it works
@@ -83,7 +83,7 @@ peak RSS ~4.8 MB). Direct deps are only `rusqlite` (bundled) and `libc`
 
 Two simulated 54s incidents (baseline → CPU hog → memory hog → disk churn →
 recovery), each diagnosed blind by a fresh subagent allowed only
-`blackbox status/timeline/report` on a DB copy:
+`echest status/timeline/report` on a DB copy:
 
 - Round 1: CPU (`yes`×8, 64–70% busy) and memory (`python3`, +2.16 GB RSS)
   identified exactly. Disk phase was planted into `/tmp` (tmpfs) and correctly

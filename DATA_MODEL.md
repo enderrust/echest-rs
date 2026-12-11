@@ -3,7 +3,7 @@
 ## Core entities
 
 ### Session
-One uninterrupted BlackBox run. Implemented fields (schema v1):
+One uninterrupted Echest run. Implemented fields (schema v1):
 - `id`: unique identifier (AUTOINCREMENT);
 - `started_at_unix_ns`: wall-clock start;
 - `ended_at_unix_ns`: nullable until closed (NULL = OPEN/interrupted);
