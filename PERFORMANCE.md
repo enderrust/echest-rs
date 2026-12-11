@@ -77,3 +77,16 @@ First prototype numbers (see PHASE_0_FINDINGS.md §8 for method):
   per-hour growth must come down. No other collector is measurably hot.
 - Budgets deliberately still not promised beyond these measurements. Re-measure
   after any cadence change, per the acceptance process above.
+
+## Stress results — 2026-12-11 (`tests/stress.rs`)
+
+| Scenario | Result |
+|---|---|
+| 20,000-event Hyprland burst (fake socket) | 2,661 persisted + 17,339 counted dropped = 20,000 sent; `queue_overflow` event present; accounting exact, no silent loss. Wakeup-path batching raised persisted 1,024 → 2,661 |
+| Process churn (400 short + 80×3s processes) | 445 starts / 87 exits recorded, recorder unaffected, integrity ok. Sub-2s lifetimes mostly unsampled (known limit) |
+| Read-only storage dir; `/dev/full` | Nonzero exit, error surfaced, no panic, nothing reported as persisted |
+| Abrupt termination (SIGKILL) | Reopen ok, `integrity_check=ok`, session OPEN/interrupted |
+
+Final release-binary rerun from the packaged tarball (8 s): RSS 4.7 MB,
+3,971 metrics / 364 events, 0 dropped, integrity ok. Tarball sha256 identical
+across rebuilds (reproducible-packaging check): `370f6189…946`.
