@@ -7,7 +7,7 @@ OUT="dist/echest-${VER}-x86_64-linux"
 cargo build --release --locked
 rm -rf "$OUT" "$OUT.tar.gz" "$OUT.tar.gz.sha256"
 mkdir -p "$OUT"
-cp target/release/echest LICENSE README.md CHANGELOG.md PROJECT_SPEC.md "$OUT/"
+cp target/release/echest LICENSE "$OUT/"
 # Deterministic tar: sorted names, epoch mtimes, zero owners.
 tar --sort=name --mtime='1970-01-01 00:00:00 UTC' --owner=0 --group=0 --numeric-owner \
     -czf "$OUT.tar.gz" -C dist "$(basename "$OUT")"
