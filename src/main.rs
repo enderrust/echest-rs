@@ -190,7 +190,14 @@ fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
 #[derive(Default)]
 struct CollectState {
     procs: HashMap<(i64, i64), String>, // (pid,starttime) -> comm
+    proc_last: HashMap<(i64, i64), (f64, f64)>, // last emitted (cpu_ticks, rss_bytes) per process
     battery_status: HashMap<String, String>,
+}
+/// Unchanged counters carry no information (report derives deltas): rows are
+/// emitted only on first sight or when cpu_ticks/rss actually changed.
+/// Absence of a row therefore means "unchanged", never "missing".
+fn proc_changed(last: &HashMap<(i64, i64), (f64, f64)>, key: (i64, i64), cpu: f64, rss: f64) -> bool {
+    last.get(&key) != Some(&(cpu, rss))
 }
 fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64;
@@ -208,12 +215,18 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
             state.procs.insert(key, p.comm.clone());
         }
-        let labels = format!("pid={} starttime={}", p.pid, p.starttime);
-        out.push(ml("process.cpu_ticks", p.utime + p.stime, "ticks", labels.clone()));
-        out.push(ml("process.rss_bytes", p.rss_pages.max(0) as f64 * page, "bytes", labels));
+        let cpu = p.utime + p.stime;
+        let rss = p.rss_pages.max(0) as f64 * page;
+        if proc_changed(&state.proc_last, key, cpu, rss) {
+            let labels = format!("pid={} starttime={}", p.pid, p.starttime);
+            out.push(ml("process.cpu_ticks", cpu, "ticks", labels.clone()));
+            out.push(ml("process.rss_bytes", rss, "bytes", labels));
+            state.proc_last.insert(key, (cpu, rss));
+        }
     }
     let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
     for k in exited {
+        state.proc_last.remove(&k);
         let comm = state.procs.remove(&k).unwrap_or_default();
         out.push(ev("process_exit", "proc", format!("pid={} starttime={} comm={}", k.0, k.1, comm.chars().take(64).collect::<String>())));
     }
@@ -674,6 +687,16 @@ mod tests {
     fn json_escape_covers_quotes_and_controls() {
         assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
         assert_eq!(json_escape("plain"), "plain");
+    }
+    #[test]
+    fn proc_changed_only_on_first_or_delta() {
+        let mut last: HashMap<(i64, i64), (f64, f64)> = Default::default();
+        assert!(proc_changed(&last, (7, 42), 10.0, 4096.0)); // first sight
+        last.insert((7, 42), (10.0, 4096.0));
+        assert!(!proc_changed(&last, (7, 42), 10.0, 4096.0)); // unchanged: skip row
+        assert!(proc_changed(&last, (7, 42), 11.0, 4096.0)); // cpu moved
+        assert!(proc_changed(&last, (7, 42), 10.0, 8192.0)); // rss moved
+        assert!(proc_changed(&last, (7, 43), 10.0, 4096.0)); // pid reuse: new starttime
     }
     #[test]
     fn meminfo_bytes() {

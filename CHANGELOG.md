@@ -4,6 +4,11 @@
 
 ### Changed
 
+- Process collector now emits rows only when cpu_ticks/rss actually changed
+  (first sight always emits; absence = unchanged, never missing). Measured
+  8 s run: process rows 3,304 → 824, DB 456 KB → 196 KB. Steady state over
+  30 s: ~47k process rows/hour vs ~1.49M/hour before (≈97% cut). Lifecycle
+  events and report deltas unchanged; see PERFORMANCE.md.
 - Cleanup pass (no behavior change): deduplicated Hyprland drain loops into one
   `drain_events` helper, scheduler-due collection unified on `collect_if_due`,
   shutdown insert errors now reported instead of swallowed, removed dead
@@ -48,8 +53,9 @@ touching collection.
 
 ### Known limitations
 
-- Process collector costs ~1.2M rows/hour at ~330 processes; bounded by prune,
-  rotating cadence queued.
+- Process collector: change-filtered (see Unreleased); residual cost is the
+  one-time first-tick baseline (~2 rows × process count per session) plus
+  genuinely-changing processes. Rotating-subset cadence no longer queued.
 - Sub-scan-lifetime (<2 s) processes are mostly never sampled (sampling limit).
 - True ENOSPC not simulated (no tmpfs mount); storage failures tested via
   read-only dir and `/dev/full`, same error branch.

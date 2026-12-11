@@ -71,12 +71,28 @@ First prototype numbers (see PHASE_0_FINDINGS.md §8 for method):
 
 - Release binary: 2.8 MB. Peak RSS while recording: 4.8 MB.
 - 10 s recording: 4,055 rows inserted, 0 dropped events, DB ~700 KB incl. WAL.
-- Dominant cost: process enumeration every 2 s. At ~330 visible processes this
-  produces ~1.2M metric rows/hour. Retention (`prune --keep-sessions`) bounds total
-  growth; a rotating-subset/adaptive cadence is the queued optimisation if
-  per-hour growth must come down. No other collector is measurably hot.
+- Dominant cost was process enumeration every 2 s: at ~330 visible processes,
+  ~1.2M metric rows/hour emitted regardless of change. Fixed by change-filtering
+  — see next section. No other collector is measurably hot.
 - Budgets deliberately still not promised beyond these measurements. Re-measure
   after any cadence change, per the acceptance process above.
+
+## Process-collector optimisation — 2026-12-11
+
+Problem: every 2 s tick emitted 2 rows × every visible process (≈332), changed
+or not — 90% of all rows. Fix: emit process rows only on first sight or when
+cpu_ticks/rss changed (`proc_changed`); unchanged counters carry no information
+(report derives deltas from first/last, unaffected). Lifecycle detection still
+reads every `/proc/[pid]/stat` each tick, so start/exit events are unchanged.
+
+| Window | Before | After |
+|---|---|---|
+| 8 s recording | 3,304 process rows, 456 KB DB | 824 process rows, 196 KB DB |
+| 30 s recording (steady) | ~1.49M process rows/hour extrapolated | 1,028 rows incl. one-time 664-row baseline ⇒ ~47k/hour steady (≈97% cut) |
+
+Semantics note: for `process.*` metrics, a missing row at a tick means
+"unchanged since last emitted row", not "unavailable" — unavailable still
+records an explicit quality row when the source itself fails.
 
 ## Stress results — 2026-12-11 (`tests/stress.rs`)
 
