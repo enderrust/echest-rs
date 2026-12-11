@@ -108,6 +108,50 @@ fn disk_full_backs_off() {
     assert!(stdout.contains("storage_dropped=") && !stdout.contains("storage_dropped=0"), "{stdout}");
 }
 
+/// Stale socket file after compositor restart: old instance dir remains on
+/// disk (env signature still points at it) but only the new instance accepts.
+/// Recorder must try candidates beyond the stale path, not loop on it forever.
+#[test]
+fn stale_socket_discovers_new_instance() {
+    let (db, dir) = tmpdb("stale");
+    let runtime = dir.join("runtime");
+    let old_dir = runtime.join("hypr").join("oldsig");
+    let new_dir = runtime.join("hypr").join("newsig");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let old_sock = old_dir.join(".socket2.sock");
+    let new_sock = new_dir.join(".socket2.sock");
+    // Phase 1: accept, send, then close WITHOUT unlinking (stale socket file remains).
+    let listener1 = UnixListener::bind(&old_sock).expect("bind old");
+    std::thread::spawn(move || {
+        if let Ok((mut c, _)) = listener1.accept() {
+            let _ = c.write_all(b"workspace>>1\nworkspace>>2\n");
+            let _ = c.flush();
+        }
+        // listener1 dropped here; socket file remains on disk
+    });
+    // Phase 2 (starts ~3s later): new instance under a different signature.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let listener2 = UnixListener::bind(&new_sock).expect("bind new");
+        if let Ok((mut c, _)) = listener2.accept() {
+            let _ = c.write_all(b"workspace>>101\nworkspace>>102\n");
+            let _ = c.flush();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    });
+    let out = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "10"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("HYPRLAND_INSTANCE_SIGNATURE", "oldsig") // stale env: the bug condition
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("record");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, timeline, _) = run(&["timeline", "--db", &db, "--json", "--limit", "200000"]);
+    assert!(timeline.contains("\"payload\":\"1\""), "pre-restart events lost");
+    assert!(timeline.contains("\"payload\":\"101\""), "new instance never discovered (stale socket loop)");
+    assert!(timeline.contains("\"payload\":\"102\""), "new instance events incomplete");
+}
+
 /// Compositor restart: server drops the connection, recorder must reconnect
 /// (bounded backoff) and keep recording events from the new connection.
 #[test]

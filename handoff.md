@@ -30,7 +30,7 @@ Local commits on `docs/foundation-spec` (oldest → newest):
 | `dd12182` | Daily-driver: auto-retention, deadline-aligned idle tick, report disk/memory peaks, systemd unit, compositor-restart test |
 | HEAD | Read-only query opens, `comm=` in process labels + named top processes, memory/disk report flags, lazy timeline text; version 0.1.1 (see `git log`) |
 
-Test status at HEAD: 12 unit + 9 integration + 4 stress tests pass, clippy clean.
+Test status at HEAD: 12 unit + 11 integration + 6 stress tests pass, clippy clean.
 
 ## Build / run / test
 

@@ -64,6 +64,11 @@ journalctl --user -u blackbox -f                       # logs (recording/storage
 Stop with `systemctl --user stop blackbox` (SIGTERM → graceful flush). A second
 manual `record` on the same DB is rejected by the single-instance flock.
 
+Backups: stop the recorder first (clean close checkpoints the WAL), or copy
+`blackbox.db` **together with** `blackbox.db-wal` and `blackbox.db-shm`.
+Copying the `.db` file alone silently loses everything still only in the WAL,
+and a WAL copy without `-shm` needs a writable directory to open.
+
 ## Principles
 
 - **Local by default:** no telemetry uploads, cloud dependency, or network listener.

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Hyprland discovery now tries all candidate sockets (env-signature first,
+  then other instance dirs newest-first): a stale socket file left by a dead
+  compositor instance no longer traps reconnects forever (verified by
+  subagent experiment + regression test). `--help`/`-h`/`help` print usage
+  instead of being ignored (previously `record --help` started recording).
+
 ## 0.1.1 — 2026-12-11
 
 ### Changed
