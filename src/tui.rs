@@ -1322,7 +1322,9 @@ fn render(app: &mut App, width: usize, height: usize) -> String {
     }
     let mut frame = String::from("\x1b[H");
     for (i, l) in lines.iter().take(height.max(1)).enumerate() {
-        if i > 0 { frame.push('\n'); }
+        // Raw mode disables ONLCR: \n alone does not return the carriage, so
+        // lines would staircase right and clip. Always use \r\n in raw mode.
+        if i > 0 { frame.push_str("\r\n"); }
         frame.push_str(l);
         frame.push_str("\x1b[K");
     }
