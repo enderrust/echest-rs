@@ -223,6 +223,28 @@ fn help_everywhere_and_unknown_flags_rejected() {
 }
 
 #[test]
+fn bare_invocation_records() {
+    // Flags only (no subcommand) defaults to record.
+    let db = tmp("bare-flags");
+    let out = Command::new(bin()).args(["--db", &db, "--seconds", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::path::Path::new(&db).exists(), "flag-only invocation must record");
+    // Truly bare `echest` (autostart-style) also records to the default DB.
+    let data_dir = std::env::temp_dir().join(format!("echest-test-{}-bare-default", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let mut child = Command::new(bin())
+        .env("XDG_DATA_HOME", &data_dir)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("bare recorder");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = child.kill();
+    let _ = child.wait();
+    let db = data_dir.join("echest").join("echest.db");
+    assert!(db.exists(), "bare invocation must create the default DB at {}", db.display());
+    let status = Command::new(bin()).args(["status", "--db", db.to_string_lossy().as_ref()]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout);
+    assert!(s.contains("integrity_check=ok") && s.contains("metrics="), "{s}");
+}
+#[test]
 fn tui_pty_smoke() {
     use std::io::Write;
     let db = tmp("tui");

@@ -35,14 +35,37 @@ cargo test
 ./target/release/echest record --keep-sessions 20
 ```
 
-Or install a systemd user service (see `contrib/echest.service`):
+Or install a systemd user service (see `contrib/echest.service`) — this is
+what makes recording autostart at login:
+
+```sh
+./scripts/install.sh
+```
+
+That runs `cargo install --path .`, installs the unit to
+`~/.config/systemd/user/`, and enables it (`daemon-reload` +
+`enable --now`). Safe to re-run after updating. Manual equivalent:
 
 ```sh
 cargo install --path .
+mkdir -p ~/.config/systemd/user
 cp contrib/echest.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now echest
 ```
+
+Requires systemd's user manager. The service starts at login; for it to
+also start at boot and survive logout, enable linger once:
+`loginctl enable-linger "$USER"` (already set on the dev machine).
+If you installed the binary somewhere other than `~/.cargo/bin`, edit
+`ExecStart` in the installed unit to match `command -v echest`.
+
+From a release tarball (`scripts/package.sh` output, which ships the
+binary, LICENSE, README, and `contrib/echest.service`): verify with
+`sha256sum -c echest-*.tar.gz.sha256`, then
+`install -Dm755 echest ~/.cargo/bin/echest`, copy the unit as above,
+and `systemctl --user enable --now echest`. Note a bare `echest` with
+no subcommand also starts recording.
 
 Run `echest --help` for all commands and flags.
 

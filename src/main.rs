@@ -889,7 +889,7 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "echest <record|status|timeline|report|prune|watch|tui> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
+const USAGE: &str = "echest <record|status|timeline|report|prune|watch|tui> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 fn print_usage(to_stderr: bool) {
     if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
 }
@@ -952,12 +952,16 @@ fn required_keep_sessions(args: &[String]) -> i64 {
 }
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { usage(); }
+    let mut args: Vec<String> = std::env::args().collect();
     // --help/-h anywhere (incl. after a subcommand) shows usage; `help` works as first arg too.
-    if args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+    if args.len() >= 2 && (args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h")) {
         print_usage(false);
         return;
+    }
+    // No subcommand (bare `echest`, or flags only like `echest --seconds 5`) means
+    // record: autostart launchers and the systemd unit must never no-op silently.
+    if args.len() < 2 || args[1].starts_with('-') {
+        args.insert(1, "record".to_string());
     }
     let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
     let session = opt_parsed(&args, "--session");
