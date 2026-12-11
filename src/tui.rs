@@ -1383,6 +1383,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
     let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
     let mut prev_lines: Vec<String> = Vec::new();
+    let mut dirty = true; // input-seen: render next loop pass, don't wait out the frame interval
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
         let (w, h) = term_size();
@@ -1399,7 +1400,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             continue;
         }
         let frame_interval = if app.globe_open && app.globe_auto { Duration::from_millis(33) } else { Duration::from_millis(200) };
-        if last_render.elapsed() >= frame_interval {
+        if dirty || last_render.elapsed() >= frame_interval {
             if app.globe_open && app.globe_auto {
                 app.globe_yaw += last_render.elapsed().as_secs_f64() * 0.25; // ~14 deg/s, time-based
             }
@@ -1411,6 +1412,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
                 let _ = so.flush();
             }
             last_render = Instant::now();
+            dirty = false;
         }
         let mut quit = false;
         let poll_ms = if app.globe_open && app.globe_auto {
@@ -1424,6 +1426,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
                 Ok(0) => break, // EOF (pty closed)
                 Ok(n) => {
                     for k in parser.feed(&buf[..n]) {
+                        dirty = true;
                         if app.handle_key(k) { quit = true; break; }
                     }
                 }
@@ -1431,6 +1434,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             }
         }
         for k in parser.flush_expired(Instant::now()) {
+            dirty = true;
             if app.handle_key(k) { quit = true; break; }
         }
         if quit || STOP.load(Ordering::SeqCst) { break; }
