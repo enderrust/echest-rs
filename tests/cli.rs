@@ -42,6 +42,51 @@ fn json_output_is_valid_shape() {
     assert!(s.contains("\"sessions\":[{"), "{s}");
 }
 #[test]
+fn prune_requires_keep_sessions() {
+    let db = tmp("prune-guard");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("run");
+    assert!(out.status.success());
+    // Bare prune must refuse (usage exit 2), not delete everything.
+    let bad = Command::new(bin()).args(["prune", "--db", &db]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2), "{}", String::from_utf8_lossy(&bad.stderr));
+    let bad2 = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "-1"]).output().unwrap();
+    assert_eq!(bad2.status.code(), Some(2));
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("session=1"), "session must survive");
+}
+
+#[test]
+fn existing_dir_untouched_and_db_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("blackbox-perms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join("bb.db").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755, "pre-existing dir must not be chmodded");
+    assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, 0o600, "db file must be private");
+}
+
+#[test]
+fn second_recorder_rejected() {
+    let db = tmp("lock");
+    let mut child = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "20"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("first recorder");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let second = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+    assert!(!second.status.success(), "second recorder must be rejected");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&second.stderr));
+    let _ = child.kill();
+    let _ = child.wait();
+    // Lock is released by the kernel on exit: recording works again.
+    let again = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+}
+
+#[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
     let mut child = Command::new(bin())
