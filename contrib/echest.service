@@ -8,7 +8,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 # Adjust the path if the binary lives elsewhere (e.g. /usr/bin/echest).
-ExecStart=%h/.cargo/bin/echest record --keep-sessions 20
+ExecStart=%h/.cargo/bin/echest record --keep-sessions 20 --rotate-seconds 86400 --max-db-mb 512
 Restart=always
 RestartSec=5
 TimeoutStopSec=30s

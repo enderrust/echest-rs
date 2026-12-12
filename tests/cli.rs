@@ -83,6 +83,7 @@ fn second_recorder_rejected() {
     let second = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
     assert!(!second.status.success(), "second recorder must be rejected");
     assert!(String::from_utf8_lossy(&second.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("echest status"), "error must name a next step: {}", String::from_utf8_lossy(&second.stderr));
     let _ = child.kill();
     let _ = child.wait();
     // Lock is released by the kernel on exit: recording works again.
@@ -126,6 +127,24 @@ fn timeline_filters_and_snapshot() {
 }
 
 #[test]
+fn timeline_truncation_and_integrity_modes() {
+    let db = tmp("trunc-integrity");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().unwrap();
+    assert!(out.status.success());
+    // A tiny limit over a multi-hundred-row session must say so on stderr.
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--limit", "5"]).output().unwrap();
+    assert!(t.status.success());
+    assert!(String::from_utf8_lossy(&t.stderr).contains("truncated"), "stderr: {}", String::from_utf8_lossy(&t.stderr));
+    assert_eq!(String::from_utf8_lossy(&t.stdout).lines().count(), 5);
+    // Default status is a quick check; --integrity opts into the full scan.
+    let st = Command::new(bin()).args(["status", "--db", &db, "--json"]).output().unwrap();
+    let s = String::from_utf8_lossy(&st.stdout);
+    assert!(s.contains("\"integrity_mode\":\"quick\""), "{s}");
+    let st = Command::new(bin()).args(["status", "--db", &db, "--json", "--integrity"]).output().unwrap();
+    let s = String::from_utf8_lossy(&st.stdout);
+    assert!(s.contains("\"integrity_mode\":\"full\"") && s.contains("\"integrity_check\":\"ok\""), "{s}");
+}
+#[test]
 fn record_auto_retention_prunes_old_sessions() {
     let db = tmp("retention");
     for _ in 0..3 {
@@ -140,6 +159,75 @@ fn record_auto_retention_prunes_old_sessions() {
     assert_eq!(s.matches("session=").count(), 2, "{s}"); // kept newest old (3) + new (4)
     assert!(s.contains("session=4") && s.contains("session=3"), "{s}");
     assert!(!s.contains("session=1 "), "{s}");
+}
+#[test]
+fn live_status_reports_real_inserted_counts() {
+    // An OPEN session must not report inserted=0 while samples are landing.
+    let db = tmp("live-counters");
+    let mut child = Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "15"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    let _ = child.kill();
+    let _ = child.wait();
+    let inserted: i64 = s.split("inserted=").nth(1).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    assert!(s.contains("OPEN/interrupted"), "session should still be open: {s}");
+    assert!(inserted > 0, "live inserted count must be > 0: {s}");
+}
+#[test]
+fn rotation_and_size_cap_bound_growth() {
+    // Sessions rotate inside one process; the size cap prunes oldest first.
+    let db = tmp("rotate");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "5", "--rotate-seconds", "2"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("session rotated"), "{s}");
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(s.matches("session=").count() >= 2, "rotation must create multiple sessions: {s}");
+    let first = s.lines().find(|l| l.starts_with("session=1 ")).unwrap_or("");
+    assert!(!first.is_empty() && !first.contains("OPEN/interrupted"), "rotated first session must be closed: {first}");
+    // Size cap 0 keeps only the newest prior session before recording.
+    let db2 = tmp("sizecap");
+    for _ in 0..3 {
+        let out = Command::new(bin()).args(["record", "--db", &db2, "--seconds", "1"]).output().unwrap();
+        assert!(out.status.success());
+    }
+    let out = Command::new(bin()).args(["record", "--db", &db2, "--seconds", "1", "--max-db-mb", "0"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("over size cap"), "record stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let status = Command::new(bin()).args(["status", "--db", &db2]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_eq!(s.matches("session=").count(), 2, "cap 0 keeps newest prior + new session: {s}");
+}
+#[test]
+fn journal_unavailable_still_records() {
+    // No journalctl on PATH (or no journal): the follower backs off, core
+    // recording is unaffected.
+    let db = tmp("nojournal");
+    let out = Command::new(bin()).env("PATH", "/nonexistent-echest-test").args(["record", "--db", &db, "--seconds", "2"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("metrics="));
+}
+#[test]
+fn export_writes_single_session_file() {
+    let db = tmp("export-src");
+    for _ in 0..2 {
+        let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+        assert!(out.status.success());
+    }
+    let out_path = std::env::temp_dir().join(format!("echest-export-test-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&out_path);
+    let out = Command::new(bin()).args(["export", "--db", &db, "--session", "1", "--out", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = Command::new(bin()).args(["status", "--db", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_eq!(s.matches("session=").count(), 1, "export must contain one session: {s}");
+    assert!(s.contains("session=1 "), "{s}");
+    let _ = std::fs::remove_file(&out_path);
 }
 #[test]
 fn queries_work_while_recording() {
@@ -187,6 +275,9 @@ fn watch_renders_summary() {
     assert!(s.contains("Echest watch"), "{s}");
     assert!(s.contains("session=1"), "{s}");
     assert!(s.contains("cpu busy"), "{s}");
+    // Repaint-in-place: a full clear may appear at most once (first frame),
+    // never on every refresh.
+    assert!(s.matches("\x1b[2J").count() <= 1, "watch must not full-clear every frame");
 }
 
 #[test]
@@ -216,6 +307,12 @@ fn help_everywhere_and_unknown_flags_rejected() {
         assert_eq!(out.status.code(), Some(2), "{args:?} should be a usage error");
     }
     assert!(!std::path::Path::new(&db).exists(), "rejected invocations must not create the DB");
+    // Errors name the offending flag instead of dumping bare usage.
+    let bad = Command::new(bin()).args(["record", "--second", "5"]).output().unwrap();
+    let e = String::from_utf8_lossy(&bad.stderr);
+    assert!(e.contains("unknown flag --second"), "stderr must name the flag: {e}");
+    let bad = Command::new(bin()).args(["frobnicate"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown command frobnicate"), "stderr must name the command");
     // --flag=value form works.
     let out = Command::new(bin()).args(["record", &format!("--db={db}"), "--seconds=1"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

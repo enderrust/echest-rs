@@ -15,6 +15,9 @@ cp contrib/echest.service "$UNIT_DIR/echest.service"
 
 systemctl --user daemon-reload
 systemctl --user enable --now echest
+# `enable --now` does not restart an already-running unit, so a re-run after
+# updating would leave the old binary/unit running. Restart unconditionally.
+systemctl --user restart echest
 
 echo "echest installed and enabled:"
 systemctl --user --no-pager status echest | head -n 20 || true

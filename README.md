@@ -6,7 +6,7 @@ thermal, battery) and Hyprland events into a local SQLite database, so
 after a slowdown, crash, or desktop freeze you can reconstruct what
 happened *before, during, and after* it.
 
-- Runs unprivileged as your normal user — no root, no daemon service needed
+- Runs unprivileged as your normal user — no root; foreground or as a systemd user service
 - No network listener, no telemetry, nothing leaves the machine
 - Correlates by timestamp only; flags are observations, not proven causes
 
@@ -29,9 +29,12 @@ cargo test
 ./target/release/echest timeline --since 10 --until 60 --metric cpu.user_ticks
 ./target/release/echest report                       # flags, peaks, top processes, gaps
 ./target/release/echest watch                        # live summary, refreshes every 2s
+./target/release/echest tui                          # interactive explorer (feat/tui branch)
+./target/release/echest export                       # one session -> standalone .db file to share
 ./target/release/echest prune --keep-sessions 5      # retention (required flag)
 
-# Run continuously in the background, bounded storage:
+# Run continuously in the background, bounded storage (sessions rotate
+# daily and the DB is size-capped by default; see --rotate-seconds/--max-db-mb):
 ./target/release/echest record --keep-sessions 20
 ```
 
