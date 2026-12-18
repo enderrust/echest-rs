@@ -360,15 +360,19 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
     let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
     Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets(rows) }
 }
-fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
+fn type_matches(r: &TimelineRow, mode: TypeMode) -> bool {
     match mode {
-        TypeMode::All => {}
-        TypeMode::Metrics => if !r.is_metric { return false; },
-        TypeMode::Events => if r.is_metric { return false; },
+        TypeMode::All => true,
+        TypeMode::Metrics => r.is_metric,
+        TypeMode::Events => !r.is_metric,
     }
-    if text.is_empty() { return true; }
-    let hay = format!("{} {} {} {} {}", r.name, r.labels, r.source, r.payload, r.value.map(|v| v.to_string()).unwrap_or_default()).to_lowercase();
-    hay.contains(&text.to_lowercase())
+}
+fn search_text(r: &TimelineRow) -> String {
+    format!("{} {} {} {} {}", r.name, r.labels, r.source, r.payload, r.value.map(|v| v.to_string()).unwrap_or_default())
+}
+#[cfg(test)]
+fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
+    type_matches(r, mode) && (text.is_empty() || search_text(r).to_lowercase().contains(&text.to_lowercase()))
 }
 fn row_text(r: &TimelineRow) -> String {
     if r.is_metric {
@@ -452,17 +456,33 @@ fn palette_filtered<'a>(query: &str, cmds: &'a [(&'static str, &'static str)]) -
 }
 
 // ---------- app state ----------
-struct Loaded { session: i64, session_open: bool, summary: Summary, rows: Vec<TimelineRow>, truncated: bool, sev_maps: SeverityMaps }
+struct Loaded {
+    session: i64,
+    session_open: bool,
+    summary: Summary,
+    rows: Vec<TimelineRow>,
+    hay: Vec<String>, // rows' search text, lowercased once: filtering must not re-allocate per keystroke
+    truncated: bool,
+    sev_maps: SeverityMaps,
+}
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
+    let empty = || Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), hay: Vec::new(), truncated: false, sev_maps: SeverityMaps::default() };
     let session = latest_session(conn, session_want)?;
-    if session == 0 { return Ok(Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), truncated: false, sev_maps: SeverityMaps::default() }); }
+    if session == 0 { return Ok(empty()); }
     let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).ok().flatten().is_none();
-    let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
-    let summary = summarize(&summary_rows);
-    let sev_maps = severity_maps(&summary_rows); // cached: rebuild per frame would cap animation fps
     let rows = load_timeline(conn, session, 50_000, filter)?;
     let truncated = rows.len() >= 50_000;
-    Ok(Loaded { session, session_open, summary, rows, truncated, sev_maps })
+    // Summary always covers the whole session, not the filtered view. With no
+    // filter active the rows are identical, so reuse them instead of loading
+    // 50k rows a second time on every auto-refresh.
+    let (summary, sev_maps) = if *filter == TimelineFilter::default() {
+        (summarize(&rows), severity_maps(&rows))
+    } else {
+        let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
+        (summarize(&summary_rows), severity_maps(&summary_rows)) // cached: rebuild per frame would cap animation fps
+    };
+    let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
+    Ok(Loaded { session, session_open, summary, rows, hay, truncated, sev_maps })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -525,7 +545,10 @@ impl App {
         a
     }
     fn rebuild_view(&mut self) {
-        self.view = self.loaded.rows.iter().enumerate().filter(|(_, r)| row_matches(r, &self.filter_text, self.type_mode)).map(|(i, _)| i).collect();
+        // Uses the precomputed lowercase haystack: no per-row allocation per keystroke.
+        let needle = self.filter_text.to_lowercase();
+        let mode = self.type_mode;
+        self.view = self.loaded.rows.iter().enumerate().filter(|(i, r)| type_matches(r, mode) && (needle.is_empty() || self.loaded.hay[*i].contains(&needle))).map(|(i, _)| i).collect();
         match self.sort_mode {
             SortMode::Chrono => {}
             SortMode::Name => self.view.sort_by(|&a, &b| self.loaded.rows[a].name.cmp(&self.loaded.rows[b].name).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))),
@@ -829,8 +852,12 @@ impl App {
 
 // ---------- rendering ----------
 fn trunc(s: &str, w: usize) -> String {
-    let mut out: String = s.chars().take(w).collect();
-    while out.chars().count() < w { out.push(' '); }
+    // Single pass: the old while-loop recounted the whole string per pad char (O(w^2)),
+    // and this runs for every line of every frame.
+    let mut out = String::with_capacity(w);
+    let mut n = 0;
+    for c in s.chars().take(w) { out.push(c); n += 1; }
+    out.extend(std::iter::repeat_n(' ', w - n));
     out
 }
 const HELP_LINES: &[&str] = &[
@@ -1502,7 +1529,8 @@ mod tests {
             mrow(1, "mem.available_bytes", 99.0),
             mrow(2, "cpu.user_ticks", 5.0),
         ];
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, truncated: false, sev_maps: SeverityMaps::default() };
+        let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay, truncated: false, sev_maps: SeverityMaps::default() };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
@@ -1626,6 +1654,20 @@ mod tests {
             mrow(3 * s, "mem.available_bytes", 10_000.0),
         ];
         assert_eq!(summarize(&rows).mem_min, Some((50.0, 2 * s)));
+    }
+    #[test]
+    fn haystack_precompute_matches_row_matches() {
+        let r = mrow(0, "cpu.user_ticks", 5.0);
+        let hay = search_text(&r).to_lowercase();
+        for q in ["", "CPU", "user", "5", "zzz"] {
+            assert_eq!(hay.contains(&q.to_lowercase()), row_matches(&r, q, TypeMode::All), "query {q:?}");
+        }
+    }
+    #[test]
+    fn trunc_pads_and_cuts_by_chars() {
+        assert_eq!(trunc("abc", 0), "");
+        assert_eq!(trunc("ab", 4), "ab  ");
+        assert_eq!(trunc("héllo", 3), "hél"); // char-based, not byte-based
     }
     #[test]
     fn filter_matches() {

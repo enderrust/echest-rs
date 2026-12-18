@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -349,9 +350,14 @@ fn hypr_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Ar
 fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Arc<AtomicU64>) {
     let mut backoff = Duration::from_secs(1);
     while !STOP.load(Ordering::SeqCst) {
-        let spawned = Command::new("journalctl")
-            .args(["--follow", "--no-pager", "--priority=4", "--output=short-iso"])
-            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut cmd = Command::new("journalctl");
+        // --lines=0: no backlog replay on restart (would duplicate events).
+        cmd.args(["--follow", "--lines=0", "--no-pager", "--priority=4", "--output=short-iso"])
+            .stdout(Stdio::piped()).stderr(Stdio::null());
+        // Die with the parent: journalctl --follow blocks on the journal and
+        // would otherwise linger as an orphan after the recorder exits.
+        unsafe { cmd.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+        let spawned = cmd.spawn();
         let mut child = match spawned {
             Ok(c) => c,
             Err(_) => { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(10)); continue; }
@@ -360,12 +366,18 @@ fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync:
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout);
             let mut buf = String::new();
+            let mut partial = false; // mid-way through a line longer than the cap
             loop {
                 buf.clear();
                 match lines.by_ref().take(8192).read_line(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let line = buf.trim();
+                        let complete = buf.ends_with('\n');
+                        if partial || !complete {
+                            partial = !complete;
+                            continue; // drop the whole oversized line, not fragments
+                        }
+                        let line = buf.trim_end();
                         if !line.is_empty() && tx.try_send(("journal".to_string(), "journal", line.to_string(), Instant::now())).is_err() {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -698,7 +710,7 @@ struct TimelineRow {
     elapsed: i64, wall: i64, is_metric: bool, name: String,
     value: Option<f64>, quality: String, labels: String, source: String, payload: String,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Option<String>, kind: Option<String> }
 fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
     use rusqlite::types::Value;
@@ -958,7 +970,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         // every 2s flickered and destroyed scrollback/copyability.
         if first { print!("\x1b[2J"); first = false; }
         for line in out.lines() {
-            print!("{line}\x1b[K\n");
+            println!("{line}\x1b[K");
         }
         print!("\x1b[J");
         use std::io::Write;
