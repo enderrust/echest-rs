@@ -1,6 +1,6 @@
 # Echest
 
-# WIP
+# EXPERIMENT DO NOT EXPECT UPDATES
 
 A local-first Linux incident recorder. It continuously records a bounded
 history of system metrics (CPU, memory, processes, disk, network,
