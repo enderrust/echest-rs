@@ -609,6 +609,12 @@ fn install_signals() {
         libc::signal(libc::SIGHUP, on_signal as *const () as usize); // terminal close = graceful flush, not abrupt kill
     }
 }
+/// Best-effort planner stats refresh: a failure must never fail the command.
+fn optimize(conn: &Connection) {
+    if let Err(e) = conn.execute_batch("PRAGMA optimize;") {
+        eprintln!("optimize error (continuing): {e}");
+    }
+}
 fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) -> rusqlite::Result<()> {
     conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
         params![now_ns(), dropped as i64, inserted as i64, session])?;
@@ -786,6 +792,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     for h in retention_threads {
         if h.join().is_err() { eprintln!("retention worker panicked (continuing)"); }
     }
+    if close.is_ok() { optimize(&conn); }
     println!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
     close?; // systemd/scripts must see a failed close, after the honest summary
     Ok(())
@@ -1218,6 +1225,7 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     tx.commit()?;
     if !drop_ids.is_empty() {
         if let Err(e) = conn.execute_batch("VACUUM;") { eprintln!("retention: VACUUM failed (space not reclaimed): {e}"); }
+        optimize(conn);
     }
     Ok(drop_ids.len())
 }
@@ -1258,6 +1266,7 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         conn.execute_batch("VACUUM;")?; // propagate: a failed reclaim must not look like success
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        optimize(conn);
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
         if count > 1 && total_size() > max_bytes {
             return Err(format!("retention: still over size cap after VACUUM ({} > {max_bytes} bytes, {count} sessions)", total_size()).into());
