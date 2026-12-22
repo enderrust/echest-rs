@@ -136,16 +136,24 @@ fn process_churn() {
     std::fs::copy("/bin/sleep", &helper).expect("copy sleep");
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut child = Command::new(bin())
-        .args(["record", "--db", &db, "--seconds", "8"])
+        .args(["record", "--db", &db, "--seconds", "12"])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("record");
     let dog = Watchdog::new(child.id(), 30);
-    // Let the first proc scan baseline pre-existing processes: only later
-    // arrivals produce process_start events.
-    std::thread::sleep(Duration::from_secs(1));
+    // Wait for the baseline instead of sleeping: the process_snapshot event
+    // proves the first scan ran, so the children below are arrivals. A fixed
+    // 1s sleep races a slow CI start and baselines them silently (0 starts).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, tl, _) = run(&["timeline", "--db", &db, "--kind", "process_snapshot", "--json", "--limit", "5"]);
+        if tl.contains("process_snapshot") { break; }
+        assert!(std::time::Instant::now() < deadline, "recorder never baselined processes");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let spawned = 24;
     let mut kids = Vec::new();
     for _ in 0..spawned {
-        kids.push(Command::new(&helper).arg("3").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("churn child"));
+        // 5s = at least two 2s scans even with scheduling jitter.
+        kids.push(Command::new(&helper).arg("5").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("churn child"));
     }
     for mut k in kids { let _ = k.wait(); }
     let status = child.wait().expect("wait recorder");
@@ -157,7 +165,7 @@ fn process_churn() {
     let needle = format!("comm={comm}");
     let starts = count_events(&timeline, "process_start", &needle);
     let exits = count_events(&timeline, "process_exit", &needle);
-    // Each child lived 3s (> the 2s scan interval), so every spawned process
+    // Each child lived 5s (> the 2s scan interval), so every spawned process
     // must be seen once, and each exit observed after it.
     assert_eq!(starts, spawned, "process_start for {comm}: got {starts}, spawned {spawned}");
     assert_eq!(exits, spawned, "process_exit for {comm}: got {exits}, spawned {spawned}");
