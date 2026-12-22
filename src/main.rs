@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst); }
 
+const SCHEMA_VERSION: i64 = 1;
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,17 +31,18 @@ CREATE TABLE IF NOT EXISTS sessions(
   inserted_samples INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS metrics(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '',
   quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
 ";
 
 // ---------- time ----------
@@ -173,6 +175,9 @@ fn parse_hypr_line(line: &str) -> Option<(String, String)> {
         // closewindow>>ADDR,TITLE  |  activewindow>>CLASS,TITLE
         "closewindow" => data.split(',').next().unwrap_or("").into(),
         "activewindow" => data.split(',').next().unwrap_or("").into(),
+        // windowtitle>>TITLE | windowtitlev2>>ADDR,TITLE: titles are never stored.
+        "windowtitle" => String::new(),
+        "windowtitlev2" => data.split(',').next().unwrap_or("").into(),
         _ => data.chars().take(256).collect(),
     };
     Some((kind.to_string(), payload))
@@ -180,6 +185,9 @@ fn parse_hypr_line(line: &str) -> Option<(String, String)> {
 
 // ---------- collectors ----------
 fn read(path: &str) -> Option<String> { std::fs::read_to_string(path).ok() }
+/// For files whose content may be arbitrary bytes (e.g. /proc/PID/stat comm):
+/// invalid UTF-8 must not hide the whole record.
+fn read_lossy(path: &str) -> Option<String> { std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()) }
 fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
     match kind {
         "cpu" => read("/proc/stat").map(|s| parse_cpu(&s)).unwrap_or_else(|| vec![unavailable("cpu.total_ticks")]),
@@ -211,10 +219,13 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let mut out = Vec::new();
     let mut snapshot_count: i64 = 0;
     let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    let mut complete_scan = true; // a partial scan must never mass-declare exits
     let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
-    for e in entries.flatten() {
+    for e in entries {
+        let e = match e { Ok(e) => e, Err(_) => { complete_scan = false; continue; } };
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
-        let Some(txt) = read(&format!("/proc/{pid}/stat")) else { continue }; // exited mid-scan: skip
+        // Lossy bytes: comm is arbitrary bytes and must not hide a process.
+        let Some(txt) = read_lossy(&format!("/proc/{pid}/stat")) else { continue }; // exited mid-scan: skip
         let Some(p) = parse_proc_stat(&txt) else { continue };
         let key = (p.pid, p.starttime);
         seen.insert(key);
@@ -242,8 +253,15 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
         out.push(ev("process_snapshot", "proc", format!("processes={snapshot_count}")));
         state.snapshotted = true;
     }
+    if !complete_scan {
+        // An entry error may have hidden live processes: skip the exit sweep
+        // this round rather than emitting false process_exit events.
+        return out;
+    }
     let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
     for k in exited {
+        // A skipped/failed stat read is not proof of exit: re-check the dir.
+        if Path::new(&format!("/proc/{}", k.0)).exists() { continue; }
         state.proc_last.remove(&k);
         let comm = state.procs.remove(&k).unwrap_or_default();
         out.push(ev("process_exit", "proc", format!("pid={} starttime={} comm={}", k.0, k.1, comm.chars().take(64).collect::<String>())));
@@ -267,9 +285,11 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
         if out.is_empty() { vec![unavailable("thermal.temp_celsius")] } else { out }
     } else {
         if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+            let mut seen: HashSet<String> = HashSet::new();
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !name.starts_with("BAT") { continue; }
+                seen.insert(name.clone());
                 if let Some(cap) = read(&format!("/sys/class/power_supply/{name}/capacity")) {
                     if let Ok(v) = cap.trim().parse::<f64>() {
                         out.push(ml("battery.capacity_pct", v, "pct", format!("bat={name}")));
@@ -283,6 +303,9 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
                     }
                 }
             }
+            // Forget removed devices: stale entries would suppress their
+            // re-appearance event and grow the map forever.
+            state.battery_status.retain(|n, _| seen.contains(n));
         }
         if out.is_empty() { vec![unavailable("battery.capacity_pct")] } else { out }
     }
@@ -323,16 +346,19 @@ fn hypr_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Ar
             backoff = (backoff * 2).min(Duration::from_secs(10));
             continue;
         };
-        backoff = Duration::from_secs(1);
         let mut lines = BufReader::new(stream);
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
             buf.clear();
-            match lines.by_ref().take(8192).read_line(&mut buf) {
+            // Bytes, not read_line: window classes/titles are arbitrary bytes
+            // and invalid UTF-8 must not kill the connection.
+            match lines.by_ref().take(8192).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(_) if buf.len() >= 8192 && !buf.ends_with('\n') => break, // oversized/malformed line: drop connection
+                Ok(_) if !buf.ends_with(b"\n") => break, // oversized/malformed line: drop connection
                 Ok(_) => {
-                    if let Some((k, p)) = parse_hypr_line(&buf) {
+                    backoff = Duration::from_secs(1); // only a working stream resets backoff
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some((k, p)) = parse_hypr_line(&text) {
                         if tx.try_send((k, "hyprland", p, Instant::now())).is_err() { dropped.fetch_add(1, Ordering::Relaxed); }
                     }
                 }
@@ -362,22 +388,23 @@ fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync:
             Ok(c) => c,
             Err(_) => { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(10)); continue; }
         };
-        backoff = Duration::from_secs(1);
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout);
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
             let mut partial = false; // mid-way through a line longer than the cap
             loop {
                 buf.clear();
-                match lines.by_ref().take(8192).read_line(&mut buf) {
+                match lines.by_ref().take(8192).read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let complete = buf.ends_with('\n');
+                        let complete = buf.ends_with(b"\n");
                         if partial || !complete {
                             partial = !complete;
                             continue; // drop the whole oversized line, not fragments
                         }
-                        let line = buf.trim_end();
+                        backoff = Duration::from_secs(1); // only output resets backoff, not a fork
+                        let line = String::from_utf8_lossy(&buf);
+                        let line = line.trim_end();
                         if !line.is_empty() && tx.try_send(("journal".to_string(), "journal", line.to_string(), Instant::now())).is_err() {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         }
@@ -392,31 +419,54 @@ fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync:
 }
 
 // ---------- storage ----------
-fn default_db() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
-    base.join("echest").join("echest.db")
+/// None when neither XDG_DATA_HOME nor HOME gives an absolute base: a relative
+/// DB path would silently record into the current directory.
+fn default_db() -> Option<PathBuf> {
+    let base = match std::env::var("XDG_DATA_HOME") {
+        Ok(v) => PathBuf::from(v),
+        Err(_) => PathBuf::from(std::env::var("HOME").ok()?).join(".local/share"),
+    };
+    if base.as_os_str().is_empty() || !base.is_absolute() { return None; }
+    Some(base.join("echest").join("echest.db"))
 }
 fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let created = !dir.exists();
         std::fs::create_dir_all(dir)?;
         if created {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot restrict {} to 0700: {e}", dir.display()))?;
+        } else if std::fs::metadata(dir).map(|m| m.permissions().mode() & 0o077 != 0).unwrap_or(false) {
+            // Not ours to chmod, but the user must know incident data is exposed.
+            eprintln!("warning: {} is accessible by other users; chmod 700 it to keep incident data private", dir.display());
         }
     }
     let conn = Connection::open(path)?;
+    // busy_timeout first: the WAL switch and schema DDL below must wait for a
+    // concurrent recorder/prune instead of failing instantly with SQLITE_BUSY.
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     if path.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {} to 0600: {e}", path.display()))?;
     }
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v > 1 { return Err(format!("unsupported schema version {v}").into()); }
-    conn.execute_batch(SCHEMA_V1)?;
+    if v > SCHEMA_VERSION { return Err(format!("unsupported schema version {v}").into()); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?; // batch commits ~1s: durability cost negligible (see findings)
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-    if v == 0 { conn.pragma_update(None, "user_version", 1)?; }
+    conn.execute_batch(SCHEMA_V1)?; // IF NOT EXISTS: also adds new indexes to old DBs
+    // Repair drift instead of trusting user_version alone: an old or partial
+    // DB can exist while user_version is still 0.
+    ensure_column(&conn, "sessions", "dropped_samples", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "inserted_samples", "INTEGER NOT NULL DEFAULT 0")?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    if v < SCHEMA_VERSION { conn.pragma_update(None, "user_version", SCHEMA_VERSION)?; }
     Ok(conn)
+}
+/// Add a column only if missing (idempotent, transactional migration step).
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let exists: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?1"), params![column], |r| r.get(0))?;
+    if exists == 0 { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?; }
+    Ok(())
 }
 /// Query commands must not mutate the DB (no DDL/pragmas, no file creation):
 /// a missing DB is an error here, unlike open_db which initializes it.
@@ -427,10 +477,14 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("cannot open database {} read-only ({e}); if this is a WAL copy without its -shm file on read-only media, copy db+wal+shm to a writable directory first", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
     Ok(conn)
 }
 fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) -> rusqlite::Result<usize> {
-    let tx = conn.transaction()?;
+    // Immediate: take the write lock up front under busy_timeout instead of
+    // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let wall = now_ns();
     let mut n = 0;
     {
@@ -461,11 +515,16 @@ fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn s
 }
 
 // ---------- record ----------
-/// Drain every already-queued reader-thread event without blocking.
+/// Drain already-queued reader-thread events without blocking. Bounded:
+/// under sustained producer load the channel may never be empty, and an
+/// unbounded drain would starve the write/sleep step.
 fn drain_events(rx: &Receiver<EventMsg>) -> Vec<Obs> {
     let mut out = Vec::new();
-    while let Ok((kind, source, payload, _)) = rx.try_recv() {
-        out.push(ev(&kind, source, payload));
+    for _ in 0..1024 {
+        match rx.try_recv() {
+            Ok((kind, source, payload, _)) => out.push(ev(&kind, source, payload)),
+            Err(_) => break,
+        }
     }
     out
 }
@@ -508,25 +567,51 @@ fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) 
         params![now_ns(), dropped as i64, inserted as i64, session])?;
     Ok(())
 }
+/// Exclusive non-blocking lock shared by every writer (record, prune).
+/// Held until process exit; the kernel releases it even on SIGKILL.
+/// A crashed/killed recorder leaves its session OPEN. Holding the lock proves
+/// no recorder is running, so close such sessions with their last observed time.
+fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("UPDATE sessions SET ended_at_unix_ns=COALESCE(
+        (SELECT MAX(wall_unix_ns) FROM metrics WHERE session_id=sessions.id),
+        (SELECT MAX(wall_unix_ns) FROM events WHERE session_id=sessions.id),
+        started_at_unix_ns),
+      inserted_samples=CASE WHEN inserted_samples=0 THEN
+        (SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+        ELSE inserted_samples END
+      WHERE ended_at_unix_ns IS NULL", [])
+}
+fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let mut lock_os = db_path.to_path_buf().into_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(&lock_os);
+    let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_path)
+        .map_err(|e| format!("cannot open lock file {}: {e}", lock_path.display()))?;
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot restrict {} to 0600: {e}", lock_path.display()))?;
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("another recorder is running for {}; try 'echest watch', 'echest status', or stop the service", db_path.display()).into());
+    }
+    Ok(lock_file)
+}
 fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>, rotate_after: Duration, max_db_bytes: u64) -> Result<(), Box<dyn std::error::Error>> {
     install_signals();
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); } // let writes fail as errors (backoff below), don't die silently
+    if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(dir)?; }
+    let _lock = acquire_db_lock(&db_path)?; // before open_db: a second recorder must not touch the DB first
     let mut conn = open_db(&db_path)?;
-    let mut lock_os = db_path.clone().into_os_string();
-    lock_os.push(".lock");
-    let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_os)
-        .map_err(|e| format!("cannot open lock file {}: {e}", Path::new(&lock_os).display()))?;
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("another recorder is already running for {}; try 'echest watch' or 'echest status'", db_path.display()).into());
+    match reconcile_open_sessions(&conn) {
+        Ok(n) if n > 0 => println!("recovered {n} interrupted session(s) from a previous run"),
+        Ok(_) => {}
+        Err(e) => eprintln!("could not reconcile previous sessions (continuing): {e}"),
     }
-    let _lock = lock_file; // held till return; flock releases on process exit incl. SIGKILL
     if let Some(keep) = keep_sessions {
         let pruned = prune_sessions(&mut conn, keep)?;
         if pruned > 0 { println!("retention: pruned {pruned} old sessions (keep={keep})"); }
     }
     let pruned_size = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
     if pruned_size > 0 { println!("retention: pruned {pruned_size} old sessions over size cap"); }
-    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,1)", params![now_ns()])?;
+    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
     let mut session = conn.last_insert_rowid();
     let mut origin = Instant::now();
     let (tx, rx) = sync_channel::<EventMsg>(1024);
@@ -567,13 +652,20 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
                 eprintln!("session close error (continuing): {e}");
             }
+            // Retention failures (disk full, BUSY) must never stop recording.
             if let Some(keep) = keep_sessions {
-                let pruned = prune_sessions(&mut conn, keep)?;
-                if pruned > 0 { println!("retention: pruned {pruned} old sessions (keep={keep})"); }
+                match prune_sessions(&mut conn, keep) {
+                    Ok(n) if n > 0 => println!("retention: pruned {n} old sessions (keep={keep})"),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("retention error (continuing): {e}"),
+                }
             }
-            let pruned_size = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
-            if pruned_size > 0 { println!("retention: pruned {pruned_size} old sessions over size cap"); }
-            conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,1)", params![now_ns()])?;
+            match prune_to_size(&mut conn, &db_path, max_db_bytes) {
+                Ok(n) if n > 0 => println!("retention: pruned {n} old sessions over size cap"),
+                Ok(_) => {}
+                Err(e) => eprintln!("retention error (continuing): {e}"),
+            }
+            conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
             session = conn.last_insert_rowid();
             origin = Instant::now();
             state = CollectState::default();
@@ -616,21 +708,22 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
         }
     }
-    // Drain whatever the reader thread already queued so shutdown loss stays counted, not silent.
+    // Settle: a reader thread may complete a send just after the first drain.
     let mut tail: Vec<Obs> = drain_events(&rx);
+    std::thread::sleep(Duration::from_millis(20));
+    tail.extend(drain_events(&rx));
     tail.extend(collect_if_due(&mut sched, &mut state));
+    writes.try_insert(&mut conn, session, origin, &tail);
     let total_dropped = dropped.load(Ordering::Relaxed);
     let session_dropped = total_dropped - dropped_baseline;
-    let expected = writes.inserted + tail.len() as u64 + 1; // +1 for the recorder_stopped event itself
-    tail.push(ev("recorder_stopped", "core", format!("inserted={expected} dropped_events={session_dropped} storage_dropped={}", writes.dropped)));
-    writes.try_insert(&mut conn, session, origin, &tail);
+    // Built after the tail insert, so it reports what actually landed.
+    let stopped = ev("recorder_stopped", "core", format!("inserted={} dropped_events={session_dropped} storage_dropped={}", writes.inserted, writes.dropped));
+    writes.try_insert(&mut conn, session, origin, &[stopped]);
     let inserted = writes.inserted;
     let all_dropped = session_dropped + writes.dropped;
-    // Same rule at shutdown: report honestly instead of dying on the close.
-    if let Err(e) = finish_session(&conn, session, all_dropped, inserted) {
-        eprintln!("error: cannot close session {session} in {}: {e}", db_path.display());
-    }
+    let close = finish_session(&conn, session, all_dropped, inserted);
     println!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
+    close?; // systemd/scripts must see a failed close, after the honest summary
     Ok(())
 }
 /// Sleep until the next collector is due (clamped), instead of a flat 100ms
@@ -660,12 +753,24 @@ fn json_escape(s: &str) -> String {
     }
     o
 }
+/// JSON number or null: SQLite can store +inf/NaN, which would be invalid JSON.
+fn json_num(v: Option<f64>) -> String {
+    match v { Some(x) if x.is_finite() => format!("{x}"), _ => "null".into() }
+}
 fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db_readonly(path)?;
     // Full integrity_check scans every page (slow on a large DB); quick_check
     // is the default for a health probe, --integrity requests the full scan.
     let pragma = if full_integrity { "PRAGMA integrity_check" } else { "PRAGMA quick_check" };
-    let integ: String = conn.query_row(pragma, [], |r| r.get(0))?;
+    // The pragma yields one row per problem: keep them all, not just the first.
+    let integ: String = {
+        let mut st = conn.prepare(pragma)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut all = Vec::new();
+        for r in rows { all.push(r?); }
+        all.join("; ")
+    };
+    let corrupt = integ != "ok";
     let integ_mode = if full_integrity { "full" } else { "quick" };
     type SessionRow = (i64, i64, Option<i64>, i64, i64, i64, i64); // id,start,end,dropped,inserted,metrics,events
     let mut sessions: Vec<SessionRow> = Vec::new();
@@ -703,6 +808,9 @@ fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<d
                 fmt_time(*started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted".into()));
         }
     }
+    // Corruption must be loud: a health check that prints problems but
+    // exits 0 is how a broken recorder stays unnoticed.
+    if corrupt { return Err(format!("integrity check failed: {integ}").into()); }
     Ok(())
 }
 #[derive(Default)]
@@ -715,6 +823,8 @@ struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Op
 fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
     use rusqlite::types::Value;
     let mut out = Vec::new();
+    // Saturating: `limit as i64 + 1` wraps to 0 (empty output) for extreme limits.
+    let fetch = i64::try_from(limit).unwrap_or(i64::MAX - 1) + 1;
     // Filters are applied in SQL before LIMIT, so --limit counts matching rows only.
     // A metric filter empties events and vice versa (AND semantics across types).
     // --kind metric|event are type filters, not event-kind names.
@@ -730,7 +840,7 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     if !want_metric || kind_match.is_some() { msql += " AND 1=0"; }
     if let Some(m) = &f.metric { msql += &format!(" AND metric=?{}", mvals.len() + 1); mvals.push(m.clone().into()); }
     msql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", mvals.len() + 1);
-    mvals.push((limit as i64 + 1).into()); // +1 row detects truncation in cmd_timeline
+    mvals.push(fetch.into()); // +1 row detects truncation in cmd_timeline
     let mut st = conn.prepare(&msql)?;
     let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
     for r in rows {
@@ -744,14 +854,16 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     if !want_event || f.metric.is_some() { esql += " AND 1=0"; }
     if let Some(k) = kind_match { esql += &format!(" AND kind=?{}", evals.len() + 1); evals.push(k.to_string().into()); }
     esql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", evals.len() + 1);
-    evals.push((limit as i64 + 1).into());
+    evals.push(fetch.into());
     let mut st = conn.prepare(&esql)?;
     let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     for r in rows {
         let (el, wall, kind, src, payload) = r?;
         out.push(TimelineRow { elapsed: el, wall, is_metric: false, name: kind, source: src, payload, ..Default::default() });
     }
-    out.sort_by_key(|r| r.elapsed);
+    // Total order: ties on elapsed_ns must not depend on SQLite row order,
+    // or --limit would cut them arbitrarily.
+    out.sort_by(|a, b| a.elapsed.cmp(&b.elapsed).then(a.wall.cmp(&b.wall)).then(b.is_metric.cmp(&a.is_metric)).then(a.name.cmp(&b.name)));
     Ok(out)
 }
 fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
@@ -769,7 +881,7 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
         // Machine-readable output (Phase 6): timeline only; `report` stays human-readable prose.
         let items: Vec<String> = rows.iter().take(limit).map(|r| {
             if r.is_metric {
-                let v = r.value.map(|x| format!("{x}")).unwrap_or_else(|| "null".into());
+                let v = json_num(r.value);
                 format!("{{\"elapsed_ns\":{},\"wall_unix_ns\":{},\"type\":\"metric\",\"metric\":\"{}\",\"value\":{v},\"quality\":\"{}\",\"labels\":\"{}\"}}",
                     r.elapsed, r.wall, json_escape(&r.name), json_escape(&r.quality), json_escape(&r.labels))
             } else {
@@ -818,17 +930,22 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
         if dt > 0.0 {
-            let busy = (dt - di) / dt * 100.0;
+            // iowait may decrease (proc(5)) and counters can reset: clamp.
+            let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
             sum += busy; cnt += 1; maxbusy = maxbusy.max(busy);
             if busy > 50.0 { println!("FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
         }
     }
     if cnt > 0 { println!("cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
     // Memory low-water mark, with when it happened.
-    if let Ok((mn, tot, at)) = conn.query_row("SELECT (SELECT MIN(value) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes'),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns LIMIT 1),(SELECT elapsed_ns FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY value ASC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))) {
-        if let (Some(mn), true) = (mn, tot > 0.0) {
-            println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
-            if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
+    // Latest non-null total (not the first sample): hotplug changes it, and a
+    // missing total must not silently suppress the whole memory section.
+    if let Ok((mn, tot, at)) = conn.query_row("SELECT (SELECT MIN(value) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1),(SELECT elapsed_ns FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY value ASC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<i64>>(2)?))) {
+        if let (Some(mn), Some(tot), Some(at)) = (mn, tot, at) {
+            if tot > 0.0 {
+                println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
+                if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
+            }
         }
     }
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
@@ -849,17 +966,26 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
         }
     }
     // Top processes by cpu_ticks delta (pid+starttime identity).
+    // Identity is pid+starttime (never comm: a rename/exec must not split the process).
     let mut first: HashMap<String, f64> = Default::default();
-    let mut last: HashMap<String, f64> = Default::default();
-    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' ORDER BY elapsed_ns")?;
+    let mut last: HashMap<String, (f64, String)> = Default::default();
+    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
-    for r in rows { let (l, v) = r?; first.entry(l.clone()).or_insert(v); last.insert(l, v); }
+    for r in rows {
+        let (l, v) = r?;
+        let key = match (label_value(&l, "pid"), label_value(&l, "starttime")) {
+            (Some(p), Some(s)) => format!("pid={p} starttime={s}"),
+            _ => l.clone(),
+        };
+        let comm = label_value(&l, "comm").unwrap_or("?").to_string();
+        first.entry(key.clone()).or_insert(v);
+        last.insert(key, (v, comm));
+    }
     drop(st);
-    let mut deltas: Vec<_> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
-    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    println!("\n## Top processes by CPU ticks delta (labels=pid,starttime,comm)");
-    for (d, k) in deltas.iter().take(10) {
-        let comm = label_value(k, "comm").unwrap_or("?");
+    let mut deltas: Vec<_> = last.iter().map(|(k, (v, c))| (v - first.get(k).copied().unwrap_or(*v), k, c)).filter(|(d, _, _)| *d > 0.0).collect();
+    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    println!("\n## Top processes by CPU ticks delta (identity=pid+starttime)");
+    for (d, k, comm) in deltas.iter().take(10) {
         println!("{comm} [{k}]: +{d:.0} ticks");
     }
     println!("\n## Events");
@@ -887,11 +1013,15 @@ fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusq
         if let Some((pel, pv)) = last.get(&key) {
             let dt = (el - pel) as f64 / 1e9;
             let dv = v - pv;
-            if dt > 0.0 && dv >= 0.0 {
+            // Gaps (suspend, dropped batch) average a spike down: skip long
+            // intervals instead of reporting a misleadingly low rate.
+            if dt > 0.0 && dt <= 10.0 && dv >= 0.0 {
                 let rate = dv / dt;
-                if rate > 100e6 { flags.push((key.clone(), rate, el)); }
-                let e = peaks.entry(key.clone()).or_insert((0.0, el));
-                if rate > e.0 { *e = (rate, el); }
+                if rate > 100e6 && flags.len() < 100 { flags.push((key.clone(), rate, el)); } // bounded
+                if rate > 0.0 {
+                    let e = peaks.entry(key.clone()).or_insert((rate, el));
+                    if rate > e.0 { *e = (rate, el); }
+                }
             }
         }
         last.insert(key, (el, v));
@@ -997,17 +1127,22 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     }
     tx.commit()?;
     if !drop_ids.is_empty() {
-        let _ = conn.execute_batch("VACUUM;"); // best effort: release freed pages to the OS
+        if let Err(e) = conn.execute_batch("VACUUM;") { eprintln!("retention: VACUUM failed (space not reclaimed): {e}"); }
     }
     Ok(drop_ids.len())
 }
 /// Delete oldest sessions until db+wal fits `max_bytes`. Never deletes the
 /// last remaining session (a recorder with zero sessions has nothing to show).
 fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Result<usize, Box<dyn std::error::Error>> {
-    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
     let file_size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let mut pruned = 0;
     loop {
+        // Deletes never shrink db/WAL by themselves: reclaim, then re-measure.
+        // Measuring first would keep deleting down to the last session.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
         if count <= 1 || file_size(db_path) + file_size(&wal) <= max_bytes { break; }
         let oldest: i64 = conn.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0))?;
@@ -1016,10 +1151,8 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         tx.execute("DELETE FROM events WHERE session_id=?1", params![oldest])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", params![oldest])?;
         tx.commit()?;
+        conn.execute_batch("VACUUM;")?; // propagate: a failed reclaim must not look like success
         pruned += 1;
-    }
-    if pruned > 0 {
-        let _ = conn.execute_batch("VACUUM;"); // best effort: release freed pages to the OS
     }
     Ok(pruned)
 }
@@ -1028,6 +1161,8 @@ fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     labels.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix))
 }
 fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
+    // Same lock as record: pruning must never delete the session being recorded.
+    let _lock = acquire_db_lock(path)?;
     let mut conn = open_db(path)?;
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let pruned = prune_sessions(&mut conn, keep)?;
@@ -1035,8 +1170,12 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn cleanup_tmp(tmp: &Path, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let _ = std::fs::remove_file(tmp);
+    e
+}
 /// Export one session as a standalone single-file DB (no WAL sidecars to
-/// copy): VACUUM INTO a fresh file, then delete every other session in it.
+/// copy): VACUUM INTO a temp file, filter it, leave WAL mode, rename into place.
 fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let src = open_db_readonly(path)?;
     let session = latest_session(&src, want)?;
@@ -1045,16 +1184,33 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
     if exists == 0 { return Err(format!("session {session} not found").into()); }
     let out = out.unwrap_or_else(|| PathBuf::from(format!("echest-session-{session}.db")));
     if out.exists() { return Err(format!("output already exists: {}", out.display()).into()); }
-    let escaped = out.display().to_string().replace('\'', "''");
-    src.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
-    let mut dest = open_db(&out)?;
-    let tx = dest.transaction()?;
-    tx.execute("DELETE FROM metrics WHERE session_id<>?1", params![session])?;
-    tx.execute("DELETE FROM events WHERE session_id<>?1", params![session])?;
-    tx.execute("DELETE FROM sessions WHERE id<>?1", params![session])?;
-    tx.commit()?;
-    let _ = dest.execute_batch("VACUUM;"); // shrink: VACUUM INTO copied every page
-    drop(dest);
+    // Build beside the destination so the final rename is atomic: a mid-way
+    // failure must never leave a plausible-looking full copy at `out`.
+    let mut tmp_os = out.clone().into_os_string();
+    tmp_os.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_str().ok_or("output path is not valid UTF-8")?;
+    let escaped = tmp_str.replace('\'', "''"); // SQL string escaping (path comes from the user)
+    src.execute_batch(&format!("VACUUM INTO '{escaped}';")).map_err(|e| cleanup_tmp(&tmp, e.into()))?;
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut dest = open_db(&tmp)?;
+        let tx = dest.transaction()?;
+        tx.execute("DELETE FROM metrics WHERE session_id<>?1", params![session])?;
+        tx.execute("DELETE FROM events WHERE session_id<>?1", params![session])?;
+        tx.execute("DELETE FROM sessions WHERE id<>?1", params![session])?;
+        tx.commit()?;
+        // A true single-file DB: no WAL mode persisted in the header, no sidecars.
+        dest.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let mode: String = dest.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        if mode != "delete" { return Err(format!("could not leave WAL mode (journal_mode={mode})").into()); }
+        dest.execute_batch("VACUUM;")?; // shrink: VACUUM INTO copied every page
+        drop(dest);
+        if out.exists() { return Err(format!("output appeared while exporting: {}", out.display()).into()); }
+        std::fs::rename(&tmp, &out)?;
+        Ok(())
+    })();
+    res.map_err(|e| cleanup_tmp(&tmp, e))?;
     println!("exported session={session} to {}", out.display());
     Ok(())
 }
@@ -1091,6 +1247,12 @@ fn validate_args(args: &[String], allowed: &[&str]) {
             if inline.is_some() && !VALUE_FLAGS.contains(&name) { usage_err(&format!("--{name} takes no value")); } // boolean flags take no value
             if VALUE_FLAGS.contains(&name) && inline.is_none() {
                 if i + 1 >= args.len() { usage_err(&format!("--{name} requires a value")); }
+                let val = &args[i + 1];
+                // Never swallow the next flag as a value (`--db --seconds`
+                // would record into a file named "--seconds").
+                if val.starts_with('-') && val.len() > 1 {
+                    usage_err(&format!("--{name} requires a value, got flag {val}; use --{name}={val} if it is really a value"));
+                }
                 i += 2;
                 continue;
             }
@@ -1105,7 +1267,7 @@ fn validate_args(args: &[String], allowed: &[&str]) {
 fn opt(args: &[String], name: &str) -> Option<String> {
     let eq = format!("{name}=");
     for w in args.windows(2) {
-        if w[0] == name { return Some(w[1].clone()); }
+        if w[0] == name && !(w[1].starts_with('-') && w[1].len() > 1) { return Some(w[1].clone()); }
     }
     args.iter().find_map(|a| a.strip_prefix(&eq).map(|v| v.to_string()))
 }
@@ -1140,7 +1302,10 @@ fn main() {
     if args.len() < 2 || args[1].starts_with('-') {
         args.insert(1, "record".to_string());
     }
-    let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    let db = match opt(&args, "--db").map(PathBuf::from).or_else(default_db) {
+        Some(p) => p,
+        None => { eprintln!("error: HOME is unset and --db was not given"); std::process::exit(2); }
+    };
     let session = opt_parsed(&args, "--session");
     let res = match args[1].as_str() {
         "record" => {
@@ -1153,7 +1318,7 @@ fn main() {
         "status" => { validate_args(&args, &["db", "json", "integrity"]); cmd_status(&db, args.iter().any(|a| a == "--json"), args.iter().any(|a| a == "--integrity")) }
         "timeline" => {
             validate_args(&args, &["db", "session", "limit", "json", "since", "until", "metric", "kind"]);
-            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage_err(&format!("{name} must be >= 0")) } else { (s * 1e9) as i64 });
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if !s.is_finite() || s < 0.0 { usage_err(&format!("{name} must be a finite number >= 0")) } else { (s * 1e9) as i64 });
             let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
             cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
         }
@@ -1162,7 +1327,7 @@ fn main() {
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
         "tui" => {
             validate_args(&args, &["db", "session", "since", "until", "metric", "kind"]);
-            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage_err(&format!("{name} must be >= 0")) } else { (s * 1e9) as i64 });
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if !s.is_finite() || s < 0.0 { usage_err(&format!("{name} must be a finite number >= 0")) } else { (s * 1e9) as i64 });
             let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
             tui::cmd_tui(&db, session, &filter)
         }
@@ -1194,6 +1359,9 @@ mod tests {
         assert_eq!(parse_hypr_line("closewindow>>0x1,Secret Title").unwrap().1, "0x1");
         assert_eq!(parse_hypr_line("activewindow>>firefox,Secret Title").unwrap().1, "firefox");
         assert_eq!(parse_hypr_line("workspace>>2").unwrap().1, "2");
+        // Title-bearing events: no title may reach the DB through the catch-all.
+        assert_eq!(parse_hypr_line("windowtitle>>Secret Title").unwrap().1, "");
+        assert_eq!(parse_hypr_line("windowtitlev2>>0x1,Secret Title").unwrap().1, "0x1");
     }
     #[test]
     fn no_catchup_after_missed_deadline() {

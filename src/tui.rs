@@ -40,13 +40,17 @@ impl RawGuard {
         }));
         let _ = SAVED.set(std::sync::Mutex::new(Some(saved)));
         let mut raw = saved;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
+        unsafe { libc::cfmakeraw(&mut raw); }
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
+            return Err("tcsetattr failed: cannot enter raw mode".into());
         }
         let mut so = std::io::stdout();
-        write!(so, "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h")?;
-        so.flush()?;
+        // On failure the guard does not exist yet, so Drop would never restore:
+        // undo raw mode here before returning.
+        if let Err(e) = write!(so, "\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h").and_then(|_| so.flush()) {
+            restore_terminal();
+            return Err(e.into());
+        }
         Ok(RawGuard)
     }
 }
@@ -64,7 +68,9 @@ fn term_size() -> (usize, usize) {
 }
 fn poll_readable(ms: i32) -> bool {
     let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut pfd, 1, ms) == 1 && (pfd.revents & libc::POLLIN) != 0 }
+    // HUP/ERR too: on terminal hangup poll wakes without POLLIN, and ignoring
+    // it would spin forever instead of reading EOF and exiting.
+    unsafe { libc::poll(&mut pfd, 1, ms) == 1 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 }
 }
 
 // ---------- keys ----------
@@ -108,8 +114,14 @@ impl InputParser {
                 None => break, // incomplete sequence: wait for more bytes
             }
         }
-        if self.buf.is_empty() { self.pending_since = None; }
-        else if self.pending_since.is_none() { self.pending_since = Some(Instant::now()); }
+        if self.buf.len() > 64 {
+            // Hostile/incomplete sequence: never grow or rescan without bound.
+            self.buf.clear();
+            out.push(Key::Other);
+        }
+        // Refresh the deadline on every new byte: a sequence trickling in must
+        // not be flushed mid-way.
+        self.pending_since = if self.buf.is_empty() { None } else { Some(Instant::now()) };
         out
     }
     /// After a timeout, a lone ESC is a real Esc key; other partial junk is Other.
@@ -124,6 +136,7 @@ impl InputParser {
             _ => Vec::new(),
         }
     }
+    #[cfg(test)]
     fn flush_all(&mut self) -> Vec<Key> {
         if self.buf.is_empty() { return Vec::new(); }
         let was_lone_esc = self.buf == [27];
@@ -212,6 +225,7 @@ impl InputParser {
         }
     }
 }
+#[cfg(test)]
 fn parse_keys(bytes: &[u8]) -> Vec<Key> {
     let mut p = InputParser::new();
     let mut out = p.feed(bytes);
@@ -273,7 +287,7 @@ fn bar_chart(values: &[f64], width: usize, height: usize) -> Vec<String> {
             let fill = level - row as f64;
             line.push(if fill >= 1.0 { '█' } else if fill >= 0.5 { '▄' } else { ' ' });
         }
-        while line.chars().count() < width { line.push(' '); }
+        line.extend(std::iter::repeat_n(' ', width.saturating_sub(sampled.len())));
         lines.push(line);
     }
     lines
@@ -329,14 +343,15 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
             for w in pts.windows(2) {
                 let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
                 if dt > 0.0 {
-                    let busy = (dt - di) / dt * 100.0;
+                    let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
                     if cpu_peak.is_none_or(|(p, _)| busy > p) { cpu_peak = Some((busy, *w[1].0)); }
                 }
             }
         }
     }
     // Min by raw bytes (compare like with like), pct computed once total is known.
-    let mem_total = rows.iter().find(|r| r.is_metric && r.name == "mem.total_bytes").and_then(|r| r.value).unwrap_or(0.0);
+    // Latest total: hotplug changes it, and severity_maps also uses the last one.
+    let mem_total = rows.iter().rev().find(|r| r.is_metric && r.name == "mem.total_bytes").and_then(|r| r.value).unwrap_or(0.0);
     let mem_min = if mem_total > 0.0 {
         rows.iter().filter(|r| r.is_metric && r.name == "mem.available_bytes")
             .filter_map(|r| r.value.map(|v| (v, r.elapsed)))
@@ -462,16 +477,19 @@ struct Loaded {
     summary: Summary,
     rows: Vec<TimelineRow>,
     hay: Vec<String>, // rows' search text, lowercased once: filtering must not re-allocate per keystroke
+    sev: Vec<f64>,    // severity per row, precomputed: severity_at per marker per frame was costly
     truncated: bool,
-    sev_maps: SeverityMaps,
 }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let empty = || Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), hay: Vec::new(), truncated: false, sev_maps: SeverityMaps::default() };
+    let empty = || Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), hay: Vec::new(), sev: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
     if session == 0 { return Ok(empty()); }
-    let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).ok().flatten().is_none();
-    let rows = load_timeline(conn, session, 50_000, filter)?;
-    let truncated = rows.len() >= 50_000;
+    // A failed lookup must not render an unknown session as "live".
+    let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).map(|r| r.is_none()).unwrap_or(false);
+    // Fetch one extra row: exactly 50_000 rows is not truncation.
+    let mut rows = load_timeline(conn, session, 50_001, filter)?;
+    let truncated = rows.len() > 50_000;
+    rows.truncate(50_000);
     // Summary always covers the whole session, not the filtered view. With no
     // filter active the rows are identical, so reuse them instead of loading
     // 50k rows a second time on every auto-refresh.
@@ -482,7 +500,8 @@ fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -
         (summarize(&summary_rows), severity_maps(&summary_rows)) // cached: rebuild per frame would cap animation fps
     };
     let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
-    Ok(Loaded { session, session_open, summary, rows, hay, truncated, sev_maps })
+    let sev = rows.iter().map(|r| severity_at(&sev_maps, r)).collect();
+    Ok(Loaded { session, session_open, summary, rows, hay, sev, truncated })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -531,7 +550,7 @@ struct App {
     globe_pitch: f64,
     globe_zoom: f64,
     globe_auto: bool,
-    globe_markers: Vec<(usize, usize, String)>,
+    globe_markers: Vec<(usize, usize, usize)>, // (x, y, row index): labels built on hover only
     last_mouse: Option<(u16, u16)>,
     palette_query: String,
     palette_index: usize,
@@ -570,9 +589,21 @@ impl App {
     fn selected_row(&self) -> Option<&TimelineRow> {
         self.view.get(self.selected).map(|&i| &self.loaded.rows[i])
     }
+    fn marker_label(&self, idx: usize) -> String {
+        let Some(row) = self.loaded.rows.get(idx) else { return String::new() };
+        let sev = self.loaded.sev.get(idx).copied().unwrap_or(0.05);
+        if row.is_metric {
+            format!("{}={} sev={:.0}% ({}) @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
+        } else {
+            format!("EVENT {} {} sev={:.0}% ({}) @+{:.1}s", row.name, row.payload, sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
+        }
+    }
     fn reload(&mut self, conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) {
+        // Set first: a persistent error must back off too, not retry every poll.
+        self.last_refresh = Instant::now();
         match load(conn, session_want, filter) {
             Ok(l) => {
+                if l.session != self.loaded.session { self.bookmarks.clear(); } // indices are per-session
                 self.loaded = l;
                 self.rebuild_view();
                 if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; }
@@ -660,21 +691,23 @@ impl App {
             if code & 32 != 0 && code & 3 == 0 && self.mouse_down {
                 if let Some((lx, ly)) = self.last_mouse {
                     self.globe_yaw += (x as i32 - lx as i32) as f64 * 0.02;
-                    self.globe_pitch = (self.globe_pitch + (y as i32 - ly as i32) as f64 * 0.02).clamp(-1.2, 1.2);
+                    // Minus: dragging down must agree with the Down key (pitch decreases).
+                    self.globe_pitch = (self.globe_pitch - (y as i32 - ly as i32) as f64 * 0.02).clamp(-1.2, 1.2);
                 }
             } else if code & 32 != 0 && code & 3 == 0 && !self.mouse_down {
                 // Hover: inspect nearest marker in place.
-                if let Some((mx, my, label)) = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs()) {
-                    if (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs() <= 3 && self.status != *label {
-                        self.status = label.clone();
+                if let Some((mx, my, idx)) = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs()).copied() {
+                    if (mx as i32 - x as i32).abs() + (my as i32 - y as i32).abs() <= 3 {
+                        let label = self.marker_label(idx);
+                        if self.status != label { self.status = label; }
                     }
                 }
             } else if code & 3 == 0 && code & 32 == 0 {
                 self.mouse_down = true;
-                // Click: inspect nearest marker within 2 cells.
-                let best = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs());
-                if let Some((mx, my, label)) = best {
-                    if (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs() <= 4 { self.status = label.clone(); }
+                // Click: inspect nearest marker within 4 cells.
+                let best = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs()).copied();
+                if let Some((mx, my, idx)) = best {
+                    if (mx as i32 - x as i32).abs() + (my as i32 - y as i32).abs() <= 4 { self.status = self.marker_label(idx); }
                 }
             }
             self.last_mouse = Some((x as u16, y as u16));
@@ -851,13 +884,51 @@ impl App {
 }
 
 // ---------- rendering ----------
+/// Case-insensitive match returning byte range in `hay`. Lowercasing can change
+/// byte length, so map every lowercase byte back to its source char offset
+/// (indexing the lowercased string directly could land mid-char and panic).
+fn highlight_range(hay: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() { return None; }
+    let mut lower = String::new();
+    let mut starts: Vec<usize> = Vec::new(); // one hay byte offset per lowercase byte
+    for (i, c) in hay.char_indices() {
+        for lc in c.to_lowercase() {
+            for _ in 0..lc.len_utf8() { starts.push(i); }
+            lower.push(lc);
+        }
+    }
+    let idx = lower.find(needle_lower)?;
+    let end_lower = idx + needle_lower.len();
+    let end = starts.get(end_lower).copied().unwrap_or(hay.len());
+    Some((starts[idx], end))
+}
+/// Display width of one char: 0 for controls/combining, 2 for common wide
+/// ranges, else 1. Not a full wcwidth table (shortcut: extend ranges if a
+/// misaligned box is ever reported for an exotic script).
+fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if c.is_control() { return 0; }
+    if (0x0300..=0x036F).contains(&u) || (0x200B..=0x200F).contains(&u) || (0xFE00..=0xFE0F).contains(&u) { return 0; }
+    if (0x1100..=0x115F).contains(&u) || (0x2E80..=0xA4CF).contains(&u) || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u) || (0xFE30..=0xFE4F).contains(&u) || (0xFF00..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u) || (0x1F300..=0x1F64F).contains(&u) || (0x1F900..=0x1F9FF).contains(&u)
+        || (0x20000..=0x3FFFD).contains(&u) { return 2; }
+    1
+}
 fn trunc(s: &str, w: usize) -> String {
-    // Single pass: the old while-loop recounted the whole string per pad char (O(w^2)),
-    // and this runs for every line of every frame.
+    // Single pass by display width (the old loop recounted per pad char,
+    // O(w^2), and this runs for every line of every frame). Control chars are
+    // dropped: /proc comm and journal text must not inject ANSI/OSC escapes.
     let mut out = String::with_capacity(w);
-    let mut n = 0;
-    for c in s.chars().take(w) { out.push(c); n += 1; }
-    out.extend(std::iter::repeat_n(' ', w - n));
+    let mut used = 0;
+    for c in s.chars() {
+        if c.is_control() { continue; }
+        let cw = char_width(c);
+        if used + cw > w { break; }
+        out.push(c);
+        used += cw;
+    }
+    out.extend(std::iter::repeat_n(' ', w - used));
     out
 }
 const HELP_LINES: &[&str] = &[
@@ -924,9 +995,9 @@ fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bo
     if needle_lower.is_empty() {
         return format!("{base}{plain}\x1b[0m");
     }
-    if let Some(idx) = plain.to_ascii_lowercase().find(needle_lower) {
+    if let Some((idx, end)) = highlight_range(plain, needle_lower) {
         let (before, rest) = plain.split_at(idx);
-        let (matched, after) = rest.split_at(needle_lower.len());
+        let (matched, after) = rest.split_at(end - idx);
         format!("{base}{before}\x1b[1;33;7m{matched}\x1b[0m{base}{after}\x1b[0m")
     } else {
         format!("{base}{plain}\x1b[0m")
@@ -941,8 +1012,9 @@ fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool,
     let border = if focused { format!("\x1b[1m{}", rgb_fg(theme.accent)) } else { "\x1b[90m".to_string() };
     let (tl, tr, bl, br, vert, horiz) = if focused { ("┏", "┓", "┗", "┛", "┃", "━") } else { ("╭", "╮", "╰", "╯", "│", "─") };
     let inner = w.saturating_sub(2);
+    let title: String = title.chars().take(w.saturating_sub(6)).collect(); // long titles must not wrap the border
     let mut top = format!("{tl}{horiz} {title} ");
-    while top.chars().count() < w - 1 { top.push_str(horiz); }
+    top.push_str(&horiz.repeat(w.saturating_sub(title.chars().count() + 5))); // single pass, not recount-per-pad
     top.push_str(tr);
     let mut lines = vec![format!("{border}{top}\x1b[0m")];
     if h >= 2 {
@@ -1158,7 +1230,8 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let radius = globe_radius(canvas_w, sub_h, app.globe_zoom);
     let cx = (canvas_w as f64) / 2.0;
     let cy = (sub_h as f64) / 2.0;
-    let maps = &app.loaded.sev_maps;
+    // Loop-invariant: was recomputed for every supersample of every subcell.
+    let (pc, ps) = (pitch.cos(), pitch.sin());
     // Subcell grid of RGB colors; None = empty space.
     let mut grid: Vec<Vec<Option<(u8, u8, u8)>>> = vec![vec![None; canvas_w]; sub_h];
     let light = (-0.45f64, 0.65f64, 0.62f64);
@@ -1185,8 +1258,8 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
                     let r2 = nx * nx + ny * ny;
                     if r2 > 1.0 { continue; }
                     let z = (1.0 - r2).sqrt();
-                    let y0 = ny * pitch.cos() + z * pitch.sin();
-                    let z0 = -ny * pitch.sin() + z * pitch.cos();
+                    let y0 = ny * pc + z * ps;
+                    let z0 = -ny * ps + z * pc;
                     let lat = y0.clamp(-1.0, 1.0).asin();
                     let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
                     let c = surface_color(lat, lon, nx, ny, z);
@@ -1220,7 +1293,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let stride = (app.loaded.rows.len() / 240).max(1);
     for (idx, row) in app.loaded.rows.iter().enumerate() {
         if idx % stride != 0 { continue; }
-        let sev = severity_at(maps, row);
+        let sev = app.loaded.sev.get(idx).copied().unwrap_or(0.05);
         let (latd, lond) = marker_latlon(row, dur, idx);
         let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
         if z <= 0.1 { continue; }
@@ -1249,12 +1322,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
             }
         }
         if mcx >= 0 && mcy >= 0 && (mcx as usize) < canvas_w && (mcy as usize) < sub_h {
-            let label = if row.is_metric {
-                format!("{}={} sev={:.0}% ({}) @+{:.1}s", row.name, row.value.map(|v| v.to_string()).unwrap_or_else(|| "MISSING".into()), sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
-            } else {
-                format!("EVENT {} {} sev={:.0}% ({}) @+{:.1}s", row.name, row.payload, sev * 100.0, tier_label(sev), row.elapsed as f64 / 1e9)
-            };
-            app.globe_markers.push((mcx as usize + 1, (mcy as usize) / 2 + 2, label));
+            app.globe_markers.push((mcx as usize + 1, (mcy as usize) / 2 + 2, idx));
         }
     }
     // Encode subcell pairs into half-blocks: ▀ (fg=top,bg=bottom), ▄, █, or space.
@@ -1378,7 +1446,7 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
 }
 /// Emit only changed lines (cursor-addressed), full redraw on size change.
 /// This is what makes 30fps animation cheap instead of flicker + flood.
-fn diff_frame(prev: &mut Vec<String>, lines: &[String]) -> String {
+fn diff_frame(prev: &mut Vec<String>, lines: Vec<String>) -> String {
     let mut out = String::new();
     if prev.len() != lines.len() {
         out.push_str("\x1b[H");
@@ -1396,7 +1464,7 @@ fn diff_frame(prev: &mut Vec<String>, lines: &[String]) -> String {
             }
         }
     }
-    *prev = lines.to_vec();
+    *prev = lines; // move, not clone: this runs every frame
     out
 }
 
@@ -1421,7 +1489,8 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             if poll_readable(200) {
                 let mut buf = [0u8; 64];
                 if let Ok(n) = stdin.read(&mut buf) {
-                    if n == 0 || parse_keys(&buf[..n]).iter().any(|k| *k == Key::Char('q') || *k == Key::CtrlC || *k == Key::Esc) { break; }
+                    // Reuse the stateful parser: a key split across reads must not be mangled.
+                    if n == 0 || parser.feed(&buf[..n]).iter().any(|k| *k == Key::Char('q') || *k == Key::CtrlC || *k == Key::Esc) { break; }
                 }
             }
             continue;
@@ -1432,7 +1501,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
                 app.globe_yaw += last_render.elapsed().as_secs_f64() * 0.25; // ~14 deg/s, time-based
             }
             let lines = build_lines(&mut app, w, h);
-            let frame = diff_frame(&mut prev_lines, &lines);
+            let frame = diff_frame(&mut prev_lines, lines);
             if !frame.is_empty() {
                 let mut so = std::io::stdout();
                 let _ = write!(so, "{frame}");
@@ -1530,7 +1599,7 @@ mod tests {
             mrow(2, "cpu.user_ticks", 5.0),
         ];
         let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay, truncated: false, sev_maps: SeverityMaps::default() };
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay, sev: Vec::new(), truncated: false };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
@@ -1634,12 +1703,12 @@ mod tests {
     fn diff_frame_only_changed_lines() {
         let mut prev: Vec<String> = Vec::new();
         let lines = vec!["aaa".to_string(), "bbb".to_string()];
-        let f1 = diff_frame(&mut prev, &lines);
+        let f1 = diff_frame(&mut prev, lines.clone());
         assert!(f1.contains("aaa") && f1.contains("bbb"));
-        let f2 = diff_frame(&mut prev, &lines);
+        let f2 = diff_frame(&mut prev, lines.clone());
         assert!(f2.is_empty(), "identical frame must emit nothing: {f2:?}");
         let lines2 = vec!["aaa".to_string(), "ccc".to_string()];
-        let f3 = diff_frame(&mut prev, &lines2);
+        let f3 = diff_frame(&mut prev, lines2);
         assert!(f3.contains("ccc") && !f3.contains("aaa"), "{f3:?}");
         assert!(f3.contains("\x1b[2;1H"), "changed line addressed directly: {f3:?}");
     }
@@ -1668,6 +1737,32 @@ mod tests {
         assert_eq!(trunc("abc", 0), "");
         assert_eq!(trunc("ab", 4), "ab  ");
         assert_eq!(trunc("héllo", 3), "hél"); // char-based, not byte-based
+    }
+    #[test]
+    fn trunc_respects_display_width_and_strips_controls() {
+        assert_eq!(trunc("日本語", 4), "日本"); // two wide chars fill 4 columns
+        assert_eq!(trunc("a日", 2), "a "); // wide char does not fit the last column
+        assert_eq!(trunc("\x1b[2Jx", 3), "[2J"); // ESC stripped, rest kept
+        assert!(!trunc("a\x1bb", 5).contains('\x1b'), "control bytes must never reach the terminal");
+    }
+    #[test]
+    fn hostile_escape_sequence_stays_bounded() {
+        let mut p = InputParser::new();
+        let mut out = p.feed(b"\x1b[");
+        out.extend(p.feed(&[b'0'; 200]));
+        assert!(p.buf.len() <= 64, "incomplete sequence must not grow unbounded: {}", p.buf.len());
+        assert!(out.contains(&Key::Other), "junk sequence must be flushed as Other");
+    }
+    #[test]
+    fn highlight_range_maps_unicode_safely() {
+        assert_eq!(highlight_range("Héllo", "é"), Some((1, 3)));
+        assert_eq!(highlight_range("abc", "zz"), None);
+        assert_eq!(highlight_range("abc", ""), None);
+        // Multi-char lowercase expansion: must not panic or split mid-char.
+        let r = highlight_range("İstanbul", "i̇stanbul");
+        assert!(r.is_some());
+        let (a, b) = r.unwrap();
+        assert!("İstanbul".is_char_boundary(a) && "İstanbul".is_char_boundary(b));
     }
     #[test]
     fn filter_matches() {

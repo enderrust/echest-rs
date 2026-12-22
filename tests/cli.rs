@@ -230,6 +230,57 @@ fn export_writes_single_session_file() {
     let _ = std::fs::remove_file(&out_path);
 }
 #[test]
+fn flag_is_never_swallowed_as_value() {
+    // `--db --seconds` used to record indefinitely into a DB named "--seconds".
+    for args in [vec!["record", "--db", "--seconds"], vec!["timeline", "--metric", "--json"]] {
+        let out = Command::new(bin()).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("requires a value"), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(!std::path::Path::new("--seconds").exists(), "must not create a DB named like a flag");
+}
+#[test]
+fn prune_refused_while_recording() {
+    let db = tmp("prune-locked");
+    let mut child = Command::new(bin()).args(["record", "--db", &db, "--seconds", "15"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let out = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "0"]).output().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!out.status.success(), "prune must refuse while a recorder runs");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&out.stderr));
+    // The recorded session survived the refused prune.
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("metrics="));
+}
+#[test]
+fn export_is_single_file_and_leaves_wal_mode() {
+    let db = tmp("export-single");
+    for _ in 0..2 {
+        let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+        assert!(out.status.success());
+    }
+    let out_path = std::env::temp_dir().join(format!("echest-export-single-{}.db", std::process::id()));
+    for suffix in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{suffix}", out_path.display())); }
+    let out = Command::new(bin()).args(["export", "--session", "1", "--db", &db, "--out", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for suffix in ["-wal", "-shm"] {
+        assert!(!std::path::Path::new(&format!("{}{suffix}", out_path.display())).exists(), "export must not leave a {suffix} sidecar");
+    }
+    let status = Command::new(bin()).args(["status", "--db", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(s.contains("session=1 ") && s.matches("session=").count() == 1, "{s}");
+    let _ = std::fs::remove_file(&out_path);
+}
+#[test]
+fn missing_home_and_db_is_an_error() {
+    // No HOME/XDG_DATA_HOME and no --db: must not record into the CWD.
+    let out = Command::new(bin()).args(["status"]).env_remove("HOME").env_remove("XDG_DATA_HOME").current_dir(std::env::temp_dir()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("HOME is unset"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+#[test]
 fn queries_work_while_recording() {
     let db = tmp("concurrent-read");
     let mut child = Command::new(bin())
