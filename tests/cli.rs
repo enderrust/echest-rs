@@ -9,7 +9,8 @@ fn record_query_report_prune() {
     let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok"), "{s}");
-    assert!(s.contains("metrics="), "{s}");
+    // Closed sessions must still show their real per-type counts, not 0.
+    assert!(s.lines().any(|l| l.contains("metrics=") && !l.contains("metrics=0 events=0")), "{s}");
     let report = Command::new(bin()).args(["report", "--db", &db]).output().unwrap();
     let r = String::from_utf8_lossy(&report.stdout);
     assert!(r.contains("cpu.user_ticks"), "{r}");

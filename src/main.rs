@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS sessions(
   ended_at_unix_ns INTEGER,
   schema_version INTEGER NOT NULL,
   dropped_samples INTEGER NOT NULL DEFAULT 0,
-  inserted_samples INTEGER NOT NULL DEFAULT 0);
+  inserted_samples INTEGER NOT NULL DEFAULT 0,
+  metrics_count INTEGER NOT NULL DEFAULT 0,
+  events_count INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS metrics(
   id INTEGER PRIMARY KEY,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -484,6 +486,15 @@ fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     // DB can exist while user_version is still 0.
     ensure_column(&conn, "sessions", "dropped_samples", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "sessions", "inserted_samples", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "metrics_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "events_count", "INTEGER NOT NULL DEFAULT 0")?;
+    // One-time backfill for DBs written before the split was persisted: status
+    // reads it instead of counting all history on every call. Matches 0 rows
+    // after the first run.
+    conn.execute("UPDATE sessions SET
+        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+        events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+        WHERE ended_at_unix_ns IS NOT NULL AND metrics_count=0 AND events_count=0 AND inserted_samples>0", [])?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     if v < SCHEMA_VERSION { conn.pragma_update(None, "user_version", SCHEMA_VERSION)?; }
     Ok(conn)
@@ -656,6 +667,14 @@ fn optimize(conn: &Connection) {
 fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) -> rusqlite::Result<()> {
     conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
         params![now_ns(), dropped as i64, inserted as i64, session])?;
+    // Persist the per-type split once (O(this session)), so `status` stays O(1).
+    // Best effort: the session is already closed, and a disk-full failure here
+    // must not turn a clean shutdown into an error (status falls back to 0).
+    if let Err(e) = conn.execute("UPDATE sessions SET
+        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=?1),
+        events_count=(SELECT COUNT(*) FROM events WHERE session_id=?1) WHERE id=?1", params![session]) {
+        eprintln!("session count update failed (continuing): {e}");
+    }
     Ok(())
 }
 /// Exclusive non-blocking lock shared by every writer (record, prune).
@@ -673,7 +692,9 @@ fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
         started_at_unix_ns),
       inserted_samples=CASE WHEN inserted_samples=0 THEN
         (SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
-        ELSE inserted_samples END
+        ELSE inserted_samples END,
+      metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+      events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
       WHERE ended_at_unix_ns IS NULL", [])
 }
 fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
@@ -893,21 +914,19 @@ fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<d
         for r in rows { let (id, n) = r?; map.insert(id, n); }
         Ok(map)
     };
-    // Ended sessions already store their row counts in inserted_samples; only
+    // Closed sessions store their per-type counts (written at close); only
     // the OPEN session's counters can lag, so only it needs a real COUNT.
     let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     let ecounts = counts("SELECT session_id,COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     {
-        let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
+        let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples,metrics_count,events_count FROM sessions ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?)))?;
         for r in rows {
-            let (id, started, ended, dropped, inserted) = r?;
-            // Counts exist only for the OPEN session (the one with lagging
-            // counters); ended sessions are summarized from inserted_samples.
+            let (id, started, ended, dropped, inserted, stored_m, stored_e) = r?;
             let (mc, ec) = if ended.is_none() {
                 (mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0))
             } else {
-                (0, 0)
+                (stored_m, stored_e)
             };
             // An OPEN session's stored counters lag until the next checkpoint;
             // show the actual row count so live health is never reported as 0.
@@ -1397,7 +1416,7 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
         let src_uri = src_uri.replace('\'', "''"); // SQL string escaping
         dest.execute_batch(&format!("ATTACH DATABASE '{src_uri}' AS src;"))?;
         let copy = (|| -> Result<(), Box<dyn std::error::Error>> {
-            dest.execute("INSERT INTO main.sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples) SELECT id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples FROM src.sessions WHERE id=?1", params![session])?;
+            dest.execute("INSERT INTO main.sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count) SELECT id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count FROM src.sessions WHERE id=?1", params![session])?;
             dest.execute("INSERT INTO main.metrics(id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) SELECT id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels FROM src.metrics WHERE session_id=?1", params![session])?;
             dest.execute("INSERT INTO main.events(id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload) SELECT id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload FROM src.events WHERE session_id=?1", params![session])?;
             Ok(())
