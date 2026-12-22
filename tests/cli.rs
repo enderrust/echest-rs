@@ -1,5 +1,5 @@
 mod common;
-use common::{bin, tmp};
+use common::{bin, tmp, wait_until_recording, ChildGuard};
 use std::process::{Command, Stdio};
 #[test]
 fn record_query_report_prune() {
@@ -14,8 +14,18 @@ fn record_query_report_prune() {
     let r = String::from_utf8_lossy(&report.stdout);
     assert!(r.contains("cpu.user_ticks"), "{r}");
     assert!(r.contains("Derived CPU busy"), "{r}");
-    assert!(r.contains("Peak disk rates"), "{r}");
-    assert!(r.contains("memory available min=") && r.contains(" at +"), "{r}");
+    // Derived sections only exist when their source samples do: a container
+    // without disks or with unavailable memory must not fail the test.
+    let (disk_r, disk_r_bad) = metric_counts(&r, "disk.read_bytes");
+    let (disk_w, disk_w_bad) = metric_counts(&r, "disk.write_bytes");
+    if real_disk_present() && ((disk_r > disk_r_bad && disk_r >= 2) || (disk_w > disk_w_bad && disk_w >= 2)) {
+        assert!(r.contains("Peak disk rates"), "{r}");
+    }
+    let (mem_n, mem_bad) = metric_counts(&r, "mem.available_bytes");
+    let (mem_total, _) = metric_counts(&r, "mem.total_bytes");
+    if mem_n > mem_bad && mem_total > 0 {
+        assert!(r.contains("memory available min=") && r.contains(" at +"), "{r}");
+    }
     assert!(r.contains("mem.available_bytes"), "{r}");
     let timeline = Command::new(bin()).args(["timeline", "--db", &db, "--limit", "20"]).output().unwrap();
     assert!(String::from_utf8_lossy(&timeline.stdout).contains("METRIC"), "timeline");
@@ -76,15 +86,15 @@ fn existing_dir_untouched_and_db_private() {
 #[test]
 fn second_recorder_rejected() {
     let db = tmp("lock");
-    let mut child = Command::new(bin())
+    let mut child = ChildGuard::new(Command::new(bin())
         .args(["record", "--db", &db, "--seconds", "20"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("first recorder");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("first recorder"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
     let second = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
     assert!(!second.status.success(), "second recorder must be rejected");
     assert!(String::from_utf8_lossy(&second.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&second.stderr));
     assert!(String::from_utf8_lossy(&second.stderr).contains("echest status"), "error must name a next step: {}", String::from_utf8_lossy(&second.stderr));
-    let _ = child.kill();
+    child.kill();
     let _ = child.wait();
     // Lock is released by the kernel on exit: recording works again.
     let again = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
@@ -107,7 +117,24 @@ fn timeline_filters_and_snapshot() {
     assert_eq!(String::from_utf8_lossy(&t.stdout).trim(), "[]");
     let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--since", "0.5", "--until", "1.5", "--metric", "cpu.user_ticks"]).output().unwrap();
     let s = String::from_utf8_lossy(&t.stdout);
-    assert!(s.contains("\"elapsed_ns\":"), "{s}");
+    let rows = json_rows(&s);
+    assert!(!rows.is_empty(), "window must contain cpu samples: {s}");
+    for row in &rows {
+        let ns = elapsed_ns(row);
+        assert!((500_000_000..=1_500_000_000).contains(&ns), "row outside [0.5s,1.5s]: {row}");
+        assert!(row.contains("\"type\":\"metric\"") && row.contains("\"metric\":\"cpu.user_ticks\""), "window must only return cpu.user_ticks metrics: {row}");
+    }
+    // --until alone: upper bound without --since.
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--until", "1", "--metric", "cpu.user_ticks"]).output().unwrap();
+    let s = String::from_utf8_lossy(&t.stdout);
+    for row in &json_rows(&s) { assert!(elapsed_ns(row) <= 1_000_000_000, "--until 1 leaked a later row: {row}"); }
+    // Inverted window matches nothing instead of silently swapping bounds.
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500", "--since", "3", "--until", "1"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&t.stdout).trim(), "[]");
+    for bad in ["-1", "abc"] {
+        let out = Command::new(bin()).args(["timeline", "--db", &db, "--since", bad]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "--since {bad}: {}", String::from_utf8_lossy(&out.stderr));
+    }
     // kind filter + snapshot: exactly one process_snapshot, no t=0 start flood
     let t = Command::new(bin()).args(["timeline", "--db", &db, "--json", "--limit", "500000", "--kind", "process_snapshot"]).output().unwrap();
     let s = String::from_utf8_lossy(&t.stdout);
@@ -164,13 +191,13 @@ fn record_auto_retention_prunes_old_sessions() {
 fn live_status_reports_real_inserted_counts() {
     // An OPEN session must not report inserted=0 while samples are landing.
     let db = tmp("live-counters");
-    let mut child = Command::new(bin())
+    let mut child = ChildGuard::new(Command::new(bin())
         .args(["record", "--db", &db, "--seconds", "15"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
     let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout).into_owned();
-    let _ = child.kill();
+    child.kill();
     let _ = child.wait();
     let inserted: i64 = s.split("inserted=").nth(1).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0);
     assert!(s.contains("OPEN/interrupted"), "session should still be open: {s}");
@@ -221,12 +248,26 @@ fn export_writes_single_session_file() {
     }
     let out_path = std::env::temp_dir().join(format!("echest-export-test-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&out_path);
+    // Never clobber or truncate an existing --out, even on failure.
+    std::fs::write(&out_path, b"do-not-touch").unwrap();
     let out = Command::new(bin()).args(["export", "--db", &db, "--session", "1", "--out", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    assert!(!out.status.success(), "export over an existing file must fail");
+    assert_eq!(std::fs::read(&out_path).unwrap(), b"do-not-touch", "failed export must leave --out byte-identical");
+    let _ = std::fs::remove_file(&out_path);
+    // A nonexistent session is an error, not an empty export file.
+    let out = Command::new(bin()).args(["export", "--db", &db, "--session", "999", "--out", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    assert!(!out.status.success(), "exporting a missing session must fail");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not found"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!out_path.exists(), "failed export must not create --out");
+    // Export a non-1 session and prove only that session survived.
+    let out = Command::new(bin()).args(["export", "--db", &db, "--session", "2", "--out", out_path.to_string_lossy().as_ref()]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let status = Command::new(bin()).args(["status", "--db", out_path.to_string_lossy().as_ref()]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", out_path.to_string_lossy().as_ref(), "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(s.contains("integrity_check=ok"), "{s}");
     assert_eq!(s.matches("session=").count(), 1, "export must contain one session: {s}");
-    assert!(s.contains("session=1 "), "{s}");
+    assert!(s.contains("session=2 "), "exported session must be 2: {s}");
+    assert!(!s.contains("session=1 "), "session 1 must not leak into the export: {s}");
     let _ = std::fs::remove_file(&out_path);
 }
 #[test]
@@ -242,11 +283,11 @@ fn flag_is_never_swallowed_as_value() {
 #[test]
 fn prune_refused_while_recording() {
     let db = tmp("prune-locked");
-    let mut child = Command::new(bin()).args(["record", "--db", &db, "--seconds", "15"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut child = ChildGuard::new(Command::new(bin()).args(["record", "--db", &db, "--seconds", "15"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
     let out = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "0"]).output().unwrap();
-    let _ = child.kill();
+    child.kill();
     let _ = child.wait();
     assert!(!out.status.success(), "prune must refuse while a recorder runs");
     assert!(String::from_utf8_lossy(&out.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&out.stderr));
@@ -283,25 +324,25 @@ fn missing_home_and_db_is_an_error() {
 #[test]
 fn queries_work_while_recording() {
     let db = tmp("concurrent-read");
-    let mut child = Command::new(bin())
+    let mut child = ChildGuard::new(Command::new(bin())
         .args(["record", "--db", &db, "--seconds", "15"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
     for cmd in ["status", "timeline", "report"] {
         let out = Command::new(bin()).args([cmd, "--db", &db]).output().unwrap();
         assert!(out.status.success(), "{cmd} during recording: {}", String::from_utf8_lossy(&out.stderr));
     }
-    let _ = child.kill();
+    child.kill();
     let _ = child.wait();
 }
 
 #[test]
 fn sighup_shuts_down_gracefully() {
     let db = tmp("hup");
-    let child = Command::new(bin())
+    let child = ChildGuard::new(Command::new(bin())
         .args(["record", "--db", &db, "--seconds", "30"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
     let _ = Command::new("kill").args(["-HUP", &child.id().to_string()]).status();
     let out = child.wait_with_output().expect("wait");
     assert!(out.status.success(), "SIGHUP should flush and exit cleanly");
@@ -316,19 +357,25 @@ fn watch_renders_summary() {
     let db = tmp("watch");
     let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("record");
     assert!(out.status.success());
-    let mut child = Command::new(bin())
+    let mut child = ChildGuard::new(Command::new(bin())
         .args(["watch", "--db", &db])
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("watch");
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let _ = child.kill();
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("watch"));
+    // watch refreshes every 2s: ~5s guarantees at least two repaint frames.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    child.kill();
     let out = child.wait_with_output().expect("watch output");
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("Echest watch"), "{s}");
     assert!(s.contains("session=1"), "{s}");
     assert!(s.contains("cpu busy"), "{s}");
-    // Repaint-in-place: a full clear may appear at most once (first frame),
-    // never on every refresh.
-    assert!(s.matches("\x1b[2J").count() <= 1, "watch must not full-clear every frame");
+    // Repaint-in-place: every frame homes the cursor, but only the first
+    // frame may fully clear the screen.
+    let frames = s.matches("\x1b[H").count();
+    assert!(frames >= 2, "watch must refresh at least twice in ~5s, got {frames}: {s}");
+    assert_eq!(s.matches("\x1b[2J").count(), 1, "exactly one full clear (first frame): {s}");
+    // Content refreshes: the per-frame timestamp changes, not just the cursor.
+    let stamps: std::collections::HashSet<&str> = s.split("Echest watch — ").skip(1).filter_map(|t| t.split(" (Ctrl-C").next()).collect();
+    assert!(stamps.len() >= 2, "watch content must refresh between frames: {stamps:?}");
 }
 
 #[test]
@@ -380,13 +427,13 @@ fn bare_invocation_records() {
     // Truly bare `echest` (autostart-style) also records to the default DB.
     let data_dir = std::env::temp_dir().join(format!("echest-test-{}-bare-default", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
-    let mut child = Command::new(bin())
-        .env("XDG_DATA_HOME", &data_dir)
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("bare recorder");
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let _ = child.kill();
-    let _ = child.wait();
     let db = data_dir.join("echest").join("echest.db");
+    let mut child = ChildGuard::new(Command::new(bin())
+        .env("XDG_DATA_HOME", &data_dir)
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("bare recorder"));
+    wait_until_recording(db.to_string_lossy().as_ref(), std::time::Duration::from_secs(15));
+    child.kill();
+    let _ = child.wait();
     assert!(db.exists(), "bare invocation must create the default DB at {}", db.display());
     let status = Command::new(bin()).args(["status", "--db", db.to_string_lossy().as_ref()]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
@@ -400,11 +447,23 @@ fn tui_pty_smoke() {
     assert!(out.status.success());
     // Drive the TUI inside a pty (script(1)): move down twice, filter to
     // cpu.user_ticks, then quit. stty pins a sane size for the pty.
-    let cmd = format!("stty rows 24 cols 100; exec {bin} tui --db {db}", bin = bin());
+    let cmd = format!("stty rows 24 cols 100; exec {} tui --db {}", shq(bin()), shq(&db));
     let mut child = Command::new("script")
         .args(["-qec", &cmd, "/dev/null"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().expect("script");
+    // Hard deadline: a stuck TUI must never hang the whole suite forever.
+    let pid = child.id();
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = finished.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if done.load(std::sync::atomic::Ordering::SeqCst) { return; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !done.load(std::sync::atomic::Ordering::SeqCst) { libc_kill(pid as i32); }
+    });
     let mut stdin = child.stdin.take().unwrap();
     std::thread::spawn(move || {
         let _ = stdin.write_all(b"jj");
@@ -413,10 +472,13 @@ fn tui_pty_smoke() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let _ = stdin.write_all(b"/cpu.user_ticks\r");
         std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = stdin.write_all(b"\x1b"); // leave any mode before quitting
+        std::thread::sleep(std::time::Duration::from_millis(150));
         let _ = stdin.write_all(b"q");
         let _ = stdin.flush();
     });
     let out = child.wait_with_output().expect("tui under script");
+    finished.store(true, std::sync::atomic::Ordering::SeqCst);
     let raw = String::from_utf8_lossy(&out.stdout);
     // Strip ANSI escapes so text assertions survive gradient/color codes.
     let mut s = String::new();
@@ -435,19 +497,54 @@ fn tui_pty_smoke() {
 #[test]
 fn kill9_recovers() {
     let db = tmp("kill9");
-    let mut child = Command::new(bin())
+    let mut child = ChildGuard::new(Command::new(bin())
         .args(["record", "--db", &db, "--seconds", "60"])
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let pid = child.id() as i32;
-    libc_kill(pid);
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn"));
+    wait_until_recording(&db, std::time::Duration::from_secs(15));
+    libc_kill(child.id() as i32);
     let _ = child.wait();
     let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok"), "after SIGKILL: {s}");
-    assert!(s.contains("OPEN/interrupted") || s.contains("end="), "{s}");
+    let line = s.lines().find(|l| l.starts_with("session=")).unwrap_or("");
+    assert!(line.contains("OPEN/interrupted"), "killed session must stay OPEN until recovery: {s}");
+    let metrics = line.split("metrics=").nth(1).and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    assert!(metrics > 0, "killed session must have committed metrics: {s}");
+    // The kernel released the lock and WAL survived: a new recorder recovers both.
+    let again = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+    assert!(again.status.success(), "record after SIGKILL: {}", String::from_utf8_lossy(&again.stderr));
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout);
+    assert!(!s.contains("OPEN/interrupted"), "recovery must close the interrupted session: {s}");
 }
-// minimal kill without extra crate in test: use /bin/kill
+/// Minimal kill without an extra crate: use /bin/kill.
 fn libc_kill(pid: i32) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+/// POSIX shell single-quoting for values interpolated into `script -qec`.
+fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+/// (samples, unavailable) for one metric from `report`'s collector-health lines.
+fn metric_counts(report: &str, metric: &str) -> (u64, u64) {
+    let prefix = format!("{metric}: samples=");
+    report.lines().find_map(|l| l.strip_prefix(&prefix)).map(|rest| {
+        let n = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let bad = rest.split("unavailable=").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (n, bad)
+    }).unwrap_or((0, 0))
+}
+/// True when /proc/diskstats exposes a non-loop/ram device the collector can use.
+fn real_disk_present() -> bool {
+    std::fs::read_to_string("/proc/diskstats").map(|s| s.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.len() >= 10 && !f[2].starts_with("loop") && !f[2].starts_with("ram")
+    })).unwrap_or(false)
+}
+/// Split a timeline JSON array into row objects (no JSON crate needed).
+fn json_rows(s: &str) -> Vec<String> {
+    let t = s.trim();
+    if t == "[]" { return Vec::new(); }
+    t.strip_prefix("[{").and_then(|x| x.strip_suffix("}]")).unwrap_or(t).split("},{").map(|r| format!("{{{r}}}")).collect()
+}
+fn elapsed_ns(row: &str) -> i64 {
+    row.split("\"elapsed_ns\":").nth(1).and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()).and_then(|v| v.parse().ok()).unwrap_or(-1)
 }

@@ -12,6 +12,17 @@ ExecStart=%h/.cargo/bin/echest record --keep-sessions 20 --rotate-seconds 86400 
 Restart=always
 RestartSec=5
 TimeoutStopSec=30s
+# Hardening that keeps the recorder working: it only reads /proc, /sys, the
+# journal and the Hyprland socket ($XDG_RUNTIME_DIR), and writes only its
+# database directory. ProtectSystem=strict leaves /proc and /sys readable;
+# connecting to the existing socket needs no write access to the runtime dir.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/echest
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=default.target

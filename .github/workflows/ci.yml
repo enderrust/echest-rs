@@ -10,9 +10,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep this in sync with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy
+      # NOTE: `cargo fmt --all -- --check` is deliberately not a gate: the
+      # codebase does not pass it yet. Format before enabling it here.
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --release --locked
