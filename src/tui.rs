@@ -97,39 +97,55 @@ enum Key {
 /// modified-arrow sequences (ESC [ 1;5A etc.) are understood.
 struct InputParser {
     buf: Vec<u8>,
+    pos: usize, // consumed prefix of buf; compacted once it passes half
     pending_since: Option<Instant>,
 }
 impl Default for InputParser {
     fn default() -> Self { Self::new() }
 }
 impl InputParser {
-    fn new() -> Self { Self { buf: Vec::new(), pending_since: None } }
+    fn new() -> Self { Self { buf: Vec::new(), pos: 0, pending_since: None } }
+    /// Unconsumed bytes. A cursor instead of draining from the front keeps
+    /// parsing a large paste linear instead of O(n^2).
+    fn pending(&self) -> &[u8] { &self.buf[self.pos..] }
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos > self.buf.len() / 2 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
     fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
-            if self.buf.is_empty() { break; }
+            if self.pending().is_empty() { break; }
             match self.parse_one() {
                 Some(k) => out.push(k),
                 None => break, // incomplete sequence: wait for more bytes
             }
         }
-        if self.buf.len() > 64 {
+        if self.pending().len() > 64 {
             // Hostile/incomplete sequence: never grow or rescan without bound.
             self.buf.clear();
+            self.pos = 0;
             out.push(Key::Other);
         }
         // Refresh the deadline on every new byte: a sequence trickling in must
         // not be flushed mid-way.
-        self.pending_since = if self.buf.is_empty() { None } else { Some(Instant::now()) };
+        self.pending_since = if self.pending().is_empty() { None } else { Some(Instant::now()) };
         out
     }
     /// After a timeout, a lone ESC is a real Esc key; other partial junk is Other.
     fn flush_expired(&mut self, now: Instant) -> Vec<Key> {
         match self.pending_since {
-            Some(s) if now.duration_since(s) >= Duration::from_millis(50) && !self.buf.is_empty() => {
-                let was_lone_esc = self.buf == [27];
+            Some(s) if now.duration_since(s) >= Duration::from_millis(50) && !self.pending().is_empty() => {
+                let was_lone_esc = self.pending() == [27];
                 self.buf.clear();
+                self.pos = 0;
                 self.pending_since = None;
                 vec![if was_lone_esc { Key::Esc } else { Key::Other }]
             }
@@ -138,43 +154,50 @@ impl InputParser {
     }
     #[cfg(test)]
     fn flush_all(&mut self) -> Vec<Key> {
-        if self.buf.is_empty() { return Vec::new(); }
-        let was_lone_esc = self.buf == [27];
+        if self.pending().is_empty() { return Vec::new(); }
+        let was_lone_esc = self.pending() == [27];
         self.buf.clear();
+        self.pos = 0;
         self.pending_since = None;
         vec![if was_lone_esc { Key::Esc } else { Key::Other }]
     }
     /// Parse one complete key from the front of the buffer; None = need more bytes.
     fn parse_one(&mut self) -> Option<Key> {
-        let b = *self.buf.first()?;
+        let b = *self.pending().first()?;
         match b {
-            3 => { self.buf.drain(..1); Some(Key::CtrlC) }
-            16 => { self.buf.drain(..1); Some(Key::CtrlP) }
-            21 => { self.buf.drain(..1); Some(Key::PageUp) }   // Ctrl-U
-            4 => { self.buf.drain(..1); Some(Key::PageDown) } // Ctrl-D
-            b'\r' | b'\n' => { self.buf.drain(..1); Some(Key::Enter) }
-            b'\t' => { self.buf.drain(..1); Some(Key::Tab) }
-            127 | 8 => { self.buf.drain(..1); Some(Key::Backspace) }
+            3 => { self.consume(1); Some(Key::CtrlC) }
+            16 => { self.consume(1); Some(Key::CtrlP) }
+            21 => { self.consume(1); Some(Key::PageUp) }   // Ctrl-U
+            4 => { self.consume(1); Some(Key::PageDown) } // Ctrl-D
+            b'\r' | b'\n' => { self.consume(1); Some(Key::Enter) }
+            b'\t' => { self.consume(1); Some(Key::Tab) }
+            127 | 8 => { self.consume(1); Some(Key::Backspace) }
             27 => {
-                if self.buf.len() < 2 { return None; }
-                if self.buf[1] == b'[' {
+                if self.pending().len() < 2 { return None; }
+                if self.pending()[1] == b'[' {
                     // SGR mouse: ESC [ < code ; x ; y M/m
-                    if self.buf.len() >= 3 && self.buf[2] == b'<' {
-                        let end = self.buf.iter().position(|&c| c == b'M' || c == b'm')?;
-                        let body = std::str::from_utf8(&self.buf[3..end]).unwrap_or("");
-                        let mut parts = body.split(';');
-                        let code: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let x: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let y: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let release = self.buf[end] == b'm';
-                        self.buf.drain(..=end);
+                    if self.pending().len() >= 3 && self.pending()[2] == b'<' {
+                        let (end, code, x, y, release) = {
+                            let seq = self.pending();
+                            let end = seq.iter().position(|&c| c == b'M' || c == b'm')?;
+                            let body = std::str::from_utf8(&seq[3..end]).unwrap_or("");
+                            let mut parts = body.split(';');
+                            let code: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let x: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let y: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            (end, code, x, y, seq[end] == b'm')
+                        };
+                        self.consume(end + 1);
                         return Some(Key::Mouse { code, x, y, release });
                     }
-                    let mut j = 2;
-                    while j < self.buf.len() && !(0x40..=0x7e).contains(&self.buf[j]) { j += 1; }
-                    if j >= self.buf.len() { return None; }
-                    let s = std::str::from_utf8(&self.buf[2..=j]).unwrap_or("").to_string();
-                    self.buf.drain(..=j);
+                    let (s, n) = {
+                        let seq = self.pending();
+                        let mut j = 2;
+                        while j < seq.len() && !(0x40..=0x7e).contains(&seq[j]) { j += 1; }
+                        if j >= seq.len() { return None; }
+                        (std::str::from_utf8(&seq[2..=j]).unwrap_or("").to_string(), j + 1)
+                    };
+                    self.consume(n);
                     // Final byte decides; modifier params (1;5 etc.) are ignored.
                     return Some(match s.chars().last() {
                         Some('A') => Key::Up,
@@ -191,35 +214,36 @@ impl InputParser {
                         _ => Key::Other,
                     });
                 }
-                if self.buf[1] == b'O' {
-                    if self.buf.len() < 3 { return None; }
-                    let c = self.buf[2];
-                    self.buf.drain(..3);
+                if self.pending()[1] == b'O' {
+                    if self.pending().len() < 3 { return None; }
+                    let c = self.pending()[2];
+                    self.consume(3);
                     return Some(match c { b'A' => Key::Up, b'B' => Key::Down, b'H' => Key::Home, b'F' => Key::End, _ => Key::Other });
                 }
-                self.buf.drain(..1);
+                self.consume(1);
                 Some(Key::Esc)
             }
-            b if b < 0x20 => { self.buf.drain(..1); Some(Key::Other) }
+            b if b < 0x20 => { self.consume(1); Some(Key::Other) }
             _ => {
-                // One UTF-8 char; incomplete trailing char waits for more bytes.
-                let s = match std::str::from_utf8(&self.buf) {
-                    Ok(s) => s.to_string(),
-                    Err(e) if e.error_len().is_none() => {
-                        // Could be valid prefix so far: decode what's valid, hold the rest.
-                        let valid = e.valid_up_to();
-                        if valid == 0 { return None; }
-                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
-                    }
-                    Err(e) => {
-                        let valid = e.valid_up_to();
-                        if valid == 0 { self.buf.drain(..1); return Some(Key::Other); }
-                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
+                // One UTF-8 char; decode at most 4 bytes and hold an incomplete
+                // trailing char until more arrive. No owned String per key.
+                let mut invalid = false;
+                let parsed: Option<(char, usize)> = {
+                    let view = self.pending();
+                    let take = view.len().min(4);
+                    match std::str::from_utf8(&view[..take]) {
+                        Ok(s) => s.chars().next().map(|c| (c, c.len_utf8())),
+                        Err(e) if e.valid_up_to() > 0 => {
+                            let valid = e.valid_up_to();
+                            std::str::from_utf8(&view[..valid]).ok().and_then(|s| s.chars().next()).map(|c| (c, c.len_utf8()))
+                        }
+                        Err(e) if e.error_len().is_none() => return None,
+                        Err(_) => { invalid = true; None }
                     }
                 };
-                let c = s.chars().next()?;
-                let n = c.len_utf8();
-                self.buf.drain(..n);
+                if invalid { self.consume(1); return Some(Key::Other); }
+                let (c, n) = parsed?;
+                self.consume(n);
                 Some(Key::Char(c))
             }
         }
@@ -1583,6 +1607,33 @@ mod tests {
         let mut p = InputParser::new();
         assert!(p.feed(&[27]).is_empty());
         assert_eq!(p.flush_expired(Instant::now() + Duration::from_millis(60)), vec![Key::Esc]);
+    }
+    #[test]
+    fn parser_large_paste_stays_linear_and_bounded() {
+        let mut p = InputParser::new();
+        let mut keys = Vec::new();
+        let paste = b"hello world ".repeat(200);
+        for chunk in paste.chunks(7) {
+            keys.extend(p.feed(chunk));
+            assert!(p.buf.len() <= 64, "buffer must stay bounded during a paste: {}", p.buf.len());
+        }
+        assert_eq!(keys.len(), paste.len());
+        assert!(keys.iter().all(|k| matches!(k, Key::Char(_))));
+        assert!(p.buf.is_empty());
+    }
+    #[test]
+    fn parser_split_utf8_and_invalid_bytes() {
+        let mut p = InputParser::new();
+        assert!(p.feed(&[0xC3]).is_empty(), "incomplete multibyte char waits");
+        assert_eq!(p.feed(&[0xA9]), vec![Key::Char('é')]);
+        // Invalid byte in the middle: one Other, then the rest still parses.
+        assert_eq!(p.feed(&[0xFF, b'j']), vec![Key::Other, Key::Char('j')]);
+        // Truncated prefix at the end of a paste must not be lost or rescanned.
+        let mut p = InputParser::new();
+        let mut out = p.feed("aé".as_bytes());
+        out.extend(p.feed(&[0xC3]));
+        assert_eq!(out, vec![Key::Char('a'), Key::Char('é')]);
+        assert_eq!(p.pending(), &[0xC3]);
     }
     #[test]
     fn parser_handles_mouse_and_modifiers() {
