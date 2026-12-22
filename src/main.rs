@@ -6,7 +6,6 @@
 mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
@@ -82,17 +81,17 @@ fn next_deadline(prev: Instant, interval: Duration, now: Instant) -> Instant {
 enum Obs {
     // Cow: every collector names its metric with a literal, so the common
     // case must not allocate a String per sample.
-    Metric { metric: Cow<'static, str>, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
+    Metric { metric: &'static str, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
     Event { kind: String, source: &'static str, payload: String },
 }
 fn m(metric: &'static str, value: f64, unit: &'static str) -> Obs {
-    Obs::Metric { metric: Cow::Borrowed(metric), value: Some(value), unit, quality: "ok", labels: String::new() }
+    Obs::Metric { metric, value: Some(value), unit, quality: "ok", labels: String::new() }
 }
 fn ml(metric: &'static str, value: f64, unit: &'static str, labels: String) -> Obs {
-    Obs::Metric { metric: Cow::Borrowed(metric), value: Some(value), unit, quality: "ok", labels }
+    Obs::Metric { metric, value: Some(value), unit, quality: "ok", labels }
 }
 fn unavailable(metric: &'static str) -> Obs {
-    Obs::Metric { metric: Cow::Borrowed(metric), value: None, unit: "", quality: "unavailable", labels: String::new() }
+    Obs::Metric { metric, value: None, unit: "", quality: "unavailable", labels: String::new() }
 }
 fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
     Obs::Event { kind: kind.into(), source, payload: payload.chars().take(512).collect() }
@@ -525,7 +524,7 @@ fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counte
         for (elapsed, r) in rows {
             match r {
                 Obs::Metric { metric, value, unit, quality, labels } => {
-                    sm.execute(params![session, elapsed, wall, metric.as_ref(), value, unit, quality, labels])?;
+                    sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
                     n += 1;
                 }
                 Obs::Event { kind, source, payload } => {
@@ -1549,7 +1548,7 @@ mod tests {
         assert!(parse_cpu("cpu  1 2 3 4 5 6 7 8 9 10\n").len() == 10);
         let d = parse_diskstats("   7       0 loop0 1 0 8 0 2 0 16 0 0 0 0 0 0 0 0 0 0\n 259       0 nvme0n1 10 0 100 0 20 0 200 0 0 0 0 0 0 0 0 0 0\n");
         assert_eq!(d.len(), 4);
-        assert!(matches!(&d[0], Obs::Metric { metric, value: Some(v), .. } if metric=="disk.read_bytes" && *v==51200.0));
+        assert!(matches!(&d[0], Obs::Metric { metric, value: Some(v), .. } if *metric=="disk.read_bytes" && *v==51200.0));
         let n = parse_netdev("Inter-|   Receive        |  Transmit\n  eth0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n");
         assert_eq!(n.len(), 2);
         assert_eq!(fmt_time(0), "1970-01-01 00:00:00Z");
