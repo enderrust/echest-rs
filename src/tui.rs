@@ -328,50 +328,55 @@ struct Summary {
     top_procs: Vec<(String, f64)>,   // (comm, cpu ticks delta), desc, max 3
     cpu_buckets: Vec<f64>,
 }
-fn cpu_buckets(rows: &[TimelineRow]) -> Vec<f64> {
-    // Per-second CPU busy buckets from aggregate counters present in rows.
+/// One pass over CPU counter rows, shared by peak, buckets and severity.
+#[derive(Default)]
+struct CpuSeries {
+    busy: std::collections::BTreeMap<i64, f64>, // interval end elapsed -> busy fraction 0..1
+    intervals: Vec<(i64, i64, f64)>,            // (start, end, raw busy %) in time order
+}
+fn cpu_series(rows: &[TimelineRow]) -> CpuSeries {
     let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
     for r in rows {
         if r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
             if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
         }
     }
-    if cpu_rows.is_empty() { return Vec::new(); }
-    let by_t = match cpu_totals(cpu_rows.into_iter().map(Ok)) { Ok(m) => m, Err(_) => return Vec::new() };
+    let mut s = CpuSeries::default();
+    let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) else { return s };
     let pts: Vec<_> = by_t.iter().collect();
-    if pts.len() < 2 { return Vec::new(); }
-    let start = pts[0].0;
-    let mut buckets: Vec<f64> = Vec::new();
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-        let busy = if dt > 0.0 { (dt - di) / dt * 100.0 } else { 0.0 };
-        let idx = ((w[0].0 - start) / 1_000_000_000).max(0) as usize; // bucket = second the interval starts in
+        if dt > 0.0 {
+            let busy = (dt - di) / dt * 100.0;
+            s.busy.insert(*w[1].0, (busy / 100.0).clamp(0.0, 1.0));
+            s.intervals.push((*w[0].0, *w[1].0, busy));
+        } else {
+            // Keep the interval for the bucket layout (it contributes 0), as before.
+            s.intervals.push((*w[0].0, *w[1].0, 0.0));
+        }
+    }
+    s
+}
+fn cpu_buckets_from(cpu: &CpuSeries) -> Vec<f64> {
+    // Per-second CPU busy buckets from the precomputed intervals.
+    let Some(&(start, _, _)) = cpu.intervals.first() else { return Vec::new() };
+    let mut buckets: Vec<f64> = Vec::new();
+    for &(st, _, busy) in &cpu.intervals {
+        let idx = ((st - start) / 1_000_000_000).max(0) as usize; // bucket = second the interval starts in
         if idx >= buckets.len() { buckets.resize(idx + 1, 0.0); }
         buckets[idx] = buckets[idx].max(busy);
     }
     buckets
 }
-fn summarize(rows: &[TimelineRow]) -> Summary {
+#[cfg(test)]
+fn cpu_buckets(rows: &[TimelineRow]) -> Vec<f64> { cpu_buckets_from(&cpu_series(rows)) }
+fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
     let duration_s = rows.last().map(|r| r.elapsed as f64 / 1e9).unwrap_or(0.0);
-    // CPU peak interval (same counter math as report).
+    // CPU peak interval (same counter math as report), from the shared series.
     let mut cpu_peak: Option<(f64, i64)> = None;
-    {
-        let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
-        for r in rows {
-            if r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
-                if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
-            }
-        }
-        if let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) {
-            let pts: Vec<_> = by_t.iter().collect();
-            for w in pts.windows(2) {
-                let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-                if dt > 0.0 {
-                    let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
-                    if cpu_peak.is_none_or(|(p, _)| busy > p) { cpu_peak = Some((busy, *w[1].0)); }
-                }
-            }
-        }
+    for (&el, &frac) in &cpu.busy {
+        let busy = frac * 100.0;
+        if cpu_peak.is_none_or(|(p, _)| busy > p) { cpu_peak = Some((busy, el)); }
     }
     // Min by raw bytes (compare like with like), pct computed once total is known.
     // Latest total: hotplug changes it, and severity_maps also uses the last one.
@@ -397,8 +402,10 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
     let mut deltas: Vec<(f64, String)> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
     deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
-    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets(rows) }
+    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets_from(cpu) }
 }
+#[cfg(test)]
+fn summarize(rows: &[TimelineRow]) -> Summary { summarize_with_cpu(rows, &cpu_series(rows)) }
 fn type_matches(r: &TimelineRow, mode: TypeMode) -> bool {
     match mode {
         TypeMode::All => true,
@@ -406,8 +413,21 @@ fn type_matches(r: &TimelineRow, mode: TypeMode) -> bool {
         TypeMode::Events => !r.is_metric,
     }
 }
+#[cfg(test)]
 fn search_text(r: &TimelineRow) -> String {
     format!("{} {} {} {} {}", r.name, r.labels, r.source, r.payload, r.value.map(|v| v.to_string()).unwrap_or_default())
+}
+/// Lowercased search text written into one reused buffer: no intermediate
+/// format! String and no second allocation for to_lowercase().
+fn search_text_lower_into(r: &TimelineRow, buf: &mut String) {
+    use std::fmt::Write as _;
+    buf.clear();
+    for (i, field) in [&r.name, &r.labels, &r.source, &r.payload].into_iter().enumerate() {
+        if i > 0 { buf.push(' '); }
+        for c in field.chars() { buf.extend(c.to_lowercase()); }
+    }
+    buf.push(' ');
+    if let Some(v) = r.value { let _ = write!(buf, "{v}"); }
 }
 #[cfg(test)]
 fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
@@ -500,12 +520,14 @@ struct Loaded {
     session_open: bool,
     summary: Summary,
     rows: Vec<TimelineRow>,
-    hay: Vec<String>, // rows' search text, lowercased once: filtering must not re-allocate per keystroke
+    // Rows' search text, lowercased once: built on the first non-empty filter
+    // only, so an unfiltered reload never pays for it.
+    hay: Option<Vec<String>>,
     sev: Vec<f64>,    // severity per row, precomputed: severity_at per marker per frame was costly
     truncated: bool,
 }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let empty = || Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), hay: Vec::new(), sev: Vec::new(), truncated: false };
+    let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
     if session == 0 { return Ok(empty()); }
     // A failed lookup must not render an unknown session as "live".
@@ -517,15 +539,17 @@ fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -
     // Summary always covers the whole session, not the filtered view. With no
     // filter active the rows are identical, so reuse them instead of loading
     // 50k rows a second time on every auto-refresh.
+    // One CPU pass feeds peak, buckets and severity maps.
     let (summary, sev_maps) = if *filter == TimelineFilter::default() {
-        (summarize(&rows), severity_maps(&rows))
+        let cpu = cpu_series(&rows);
+        (summarize_with_cpu(&rows, &cpu), severity_maps_with_cpu(&rows, &cpu))
     } else {
         let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
-        (summarize(&summary_rows), severity_maps(&summary_rows)) // cached: rebuild per frame would cap animation fps
+        let cpu = cpu_series(&summary_rows);
+        (summarize_with_cpu(&summary_rows, &cpu), severity_maps_with_cpu(&summary_rows, &cpu)) // cached: rebuild per frame would cap animation fps
     };
-    let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
     let sev = rows.iter().map(|r| severity_at(&sev_maps, r)).collect();
-    Ok(Loaded { session, session_open, summary, rows, hay, sev, truncated })
+    Ok(Loaded { session, session_open, summary, rows, hay: None, sev, truncated })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -588,10 +612,18 @@ impl App {
         a
     }
     fn rebuild_view(&mut self) {
-        // Uses the precomputed lowercase haystack: no per-row allocation per keystroke.
         let needle = self.filter_text.to_lowercase();
+        if !needle.is_empty() && self.loaded.hay.is_none() {
+            // First real filter: build the lowercase haystack now, in one buffer.
+            let mut buf = String::new();
+            let hay = self.loaded.rows.iter().map(|r| { search_text_lower_into(r, &mut buf); buf.clone() }).collect();
+            self.loaded.hay = Some(hay);
+        }
         let mode = self.type_mode;
-        self.view = self.loaded.rows.iter().enumerate().filter(|(i, r)| type_matches(r, mode) && (needle.is_empty() || self.loaded.hay[*i].contains(&needle))).map(|(i, _)| i).collect();
+        let hay = self.loaded.hay.as_deref().unwrap_or(&[]);
+        // Reuse the Vec's capacity: this runs on every keystroke.
+        self.view.clear();
+        self.view.extend(self.loaded.rows.iter().enumerate().filter(|(i, r)| type_matches(r, mode) && (needle.is_empty() || hay[*i].contains(&needle))).map(|(i, _)| i));
         match self.sort_mode {
             SortMode::Chrono => {}
             SortMode::Name => self.view.sort_by(|&a, &b| self.loaded.rows[a].name.cmp(&self.loaded.rows[b].name).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))),
@@ -1151,36 +1183,35 @@ fn continent(lat: f64, lon: f64) -> f64 {
 struct SeverityMaps {
     cpu_busy: std::collections::BTreeMap<i64, f64>, // elapsed -> busy fraction 0..1
     mem_avail_pct: std::collections::BTreeMap<i64, f64>,
-    rates: HashMap<(String, String, i64), f64>, // (labels, metric, end elapsed) -> units/s
+    // Label/metric strings are interned once; per-row rate keys are ids, so
+    // neither building nor looking up severity clones a String.
+    label_ids: HashMap<String, u32>,
+    metric_ids: HashMap<String, u32>,
+    rates: HashMap<(u32, u32, i64), f64>, // (label id, metric id, end elapsed) -> units/s
     mem_total: f64,
 }
-fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps {
-    let mut m = SeverityMaps::default();
-    let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
-    let mut last_rate: HashMap<(String, String), (i64, f64)> = Default::default();
+fn intern(map: &mut HashMap<String, u32>, s: &str) -> u32 {
+    if let Some(&id) = map.get(s) { return id; }
+    let id = map.len() as u32;
+    map.insert(s.to_string(), id);
+    id
+}
+fn severity_maps_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> SeverityMaps {
+    let mut m = SeverityMaps { cpu_busy: cpu.busy.clone(), ..SeverityMaps::default() };
+    let mut last_rate: HashMap<(u32, u32), (i64, f64)> = Default::default();
     for r in rows {
         if !r.is_metric { continue; }
         if r.name == "mem.total_bytes" { if let Some(v) = r.value { m.mem_total = v; } }
-        if r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
-            if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
-        }
         if matches!(r.name.as_str(), "disk.write_bytes" | "disk.read_bytes" | "net.rx_bytes" | "net.tx_bytes" | "process.cpu_ticks") {
             if let Some(v) = r.value {
-                let key = (r.labels.clone(), r.name.clone());
-                if let Some((pel, pv)) = last_rate.get(&key) {
+                let key = (intern(&mut m.label_ids, &r.labels), intern(&mut m.metric_ids, &r.name));
+                if let Some(&(pel, pv)) = last_rate.get(&key) {
                     let dt = (r.elapsed - pel) as f64 / 1e9;
                     let dv = v - pv;
-                    if dt > 0.0 && dv >= 0.0 { m.rates.insert((r.labels.clone(), r.name.clone(), r.elapsed), dv / dt); }
+                    if dt > 0.0 && dv >= 0.0 { m.rates.insert((key.0, key.1, r.elapsed), dv / dt); }
                 }
                 last_rate.insert(key, (r.elapsed, v));
             }
-        }
-    }
-    if let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) {
-        let pts: Vec<_> = by_t.iter().collect();
-        for w in pts.windows(2) {
-            let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-            if dt > 0.0 { m.cpu_busy.insert(*w[1].0, ((dt - di) / dt).clamp(0.0, 1.0)); }
         }
     }
     if m.mem_total > 0.0 {
@@ -1192,6 +1223,8 @@ fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps {
     }
     m
 }
+#[cfg(test)]
+fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps { severity_maps_with_cpu(rows, &cpu_series(rows)) }
 fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     if !row.is_metric {
         return match row.name.as_str() {
@@ -1208,7 +1241,11 @@ fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     // must not render as a critical marker).
     let Some(v) = row.value else { return 0.05; };
     let busy = maps.cpu_busy.range(..=row.elapsed).next_back().map(|(_, v)| *v).unwrap_or(0.0);
-    let rate = maps.rates.get(&(row.labels.clone(), row.name.clone(), row.elapsed)).copied().unwrap_or(0.0);
+    let rate = maps.metric_ids.get(row.name.as_str())
+        .zip(maps.label_ids.get(row.labels.as_str()))
+        .and_then(|(&mid, &lid)| maps.rates.get(&(lid, mid, row.elapsed)))
+        .copied()
+        .unwrap_or(0.0);
     let sev = if row.name.starts_with("cpu.") {
         busy
     } else if row.name == "process.cpu_ticks" {
@@ -1649,8 +1686,7 @@ mod tests {
             mrow(1, "mem.available_bytes", 99.0),
             mrow(2, "cpu.user_ticks", 5.0),
         ];
-        let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay, sev: Vec::new(), truncated: false };
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay: None, sev: Vec::new(), truncated: false };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
