@@ -6,7 +6,7 @@ fn record_query_report_prune() {
     let db = tmp("main");
     let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "3"]).output().expect("run");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok"), "{s}");
     assert!(s.contains("metrics="), "{s}");
@@ -45,7 +45,7 @@ fn json_output_is_valid_shape() {
     assert!(s.starts_with("[{\"elapsed_ns\":"), "timeline json: {s}");
     assert!(s.contains("\"type\":\"metric\""), "{s}");
     assert!(s.trim_end().ends_with(']'), "{s}");
-    let st = Command::new(bin()).args(["status", "--db", &db, "--json"]).output().unwrap();
+    let st = Command::new(bin()).args(["status", "--db", &db, "--json", "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&st.stdout);
     assert!(s.contains("\"integrity_check\":\"ok\""), "{s}");
     assert!(s.contains("\"sessions\":[{"), "{s}");
@@ -60,7 +60,7 @@ fn prune_requires_keep_sessions() {
     assert_eq!(bad.status.code(), Some(2), "{}", String::from_utf8_lossy(&bad.stderr));
     let bad2 = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "-1"]).output().unwrap();
     assert_eq!(bad2.status.code(), Some(2));
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).contains("session=1"), "session must survive");
 }
 
@@ -73,7 +73,7 @@ fn existing_dir_untouched_and_db_private() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     // status is read-only now: missing DB is an error, never silently created.
-    let missing = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let missing = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("database not found"));
     assert!(!std::path::Path::new(&db).exists(), "read-only status must not create the DB");
@@ -163,10 +163,10 @@ fn timeline_truncation_and_integrity_modes() {
     assert!(t.status.success());
     assert!(String::from_utf8_lossy(&t.stderr).contains("truncated"), "stderr: {}", String::from_utf8_lossy(&t.stderr));
     assert_eq!(String::from_utf8_lossy(&t.stdout).lines().count(), 5);
-    // Default status is a quick check; --integrity opts into the full scan.
+    // Default status runs no integrity pragma; --integrity opts into the full scan.
     let st = Command::new(bin()).args(["status", "--db", &db, "--json"]).output().unwrap();
     let s = String::from_utf8_lossy(&st.stdout);
-    assert!(s.contains("\"integrity_mode\":\"quick\""), "{s}");
+    assert!(s.contains("\"integrity_mode\":\"skipped\"") && s.contains("\"integrity_check\":\"skipped\""), "{s}");
     let st = Command::new(bin()).args(["status", "--db", &db, "--json", "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&st.stdout);
     assert!(s.contains("\"integrity_mode\":\"full\"") && s.contains("\"integrity_check\":\"ok\""), "{s}");
@@ -181,7 +181,7 @@ fn record_auto_retention_prunes_old_sessions() {
     let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1", "--keep-sessions", "1"]).output().unwrap();
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("retention: pruned 2 old sessions"), "{s}");
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert_eq!(s.matches("session=").count(), 2, "{s}"); // kept newest old (3) + new (4)
     assert!(s.contains("session=4") && s.contains("session=3"), "{s}");
@@ -195,7 +195,7 @@ fn live_status_reports_real_inserted_counts() {
         .args(["record", "--db", &db, "--seconds", "15"])
         .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
     wait_until_recording(&db, std::time::Duration::from_secs(15));
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout).into_owned();
     child.kill();
     let _ = child.wait();
@@ -211,7 +211,7 @@ fn rotation_and_size_cap_bound_growth() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("session rotated"), "{s}");
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(s.matches("session=").count() >= 2, "rotation must create multiple sessions: {s}");
     let first = s.lines().find(|l| l.starts_with("session=1 ")).unwrap_or("");
@@ -236,7 +236,7 @@ fn journal_unavailable_still_records() {
     let db = tmp("nojournal");
     let out = Command::new(bin()).env("PATH", "/nonexistent-echest-test").args(["record", "--db", &db, "--seconds", "2"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).contains("metrics="));
 }
 #[test]
@@ -292,7 +292,7 @@ fn prune_refused_while_recording() {
     assert!(!out.status.success(), "prune must refuse while a recorder runs");
     assert!(String::from_utf8_lossy(&out.stderr).contains("another recorder"), "{}", String::from_utf8_lossy(&out.stderr));
     // The recorded session survived the refused prune.
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).contains("metrics="));
 }
 #[test]
@@ -346,7 +346,7 @@ fn sighup_shuts_down_gracefully() {
     let _ = Command::new("kill").args(["-HUP", &child.id().to_string()]).status();
     let out = child.wait_with_output().expect("wait");
     assert!(out.status.success(), "SIGHUP should flush and exit cleanly");
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok"), "{s}");
     assert!(!s.contains("OPEN/interrupted"), "session must be closed, got: {s}");
@@ -435,7 +435,7 @@ fn bare_invocation_records() {
     child.kill();
     let _ = child.wait();
     assert!(db.exists(), "bare invocation must create the default DB at {}", db.display());
-    let status = Command::new(bin()).args(["status", "--db", db.to_string_lossy().as_ref()]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", db.to_string_lossy().as_ref(), "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok") && s.contains("metrics="), "{s}");
 }
@@ -503,7 +503,7 @@ fn kill9_recovers() {
     wait_until_recording(&db, std::time::Duration::from_secs(15));
     libc_kill(child.id() as i32);
     let _ = child.wait();
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(s.contains("integrity_check=ok"), "after SIGKILL: {s}");
     let line = s.lines().find(|l| l.starts_with("session=")).unwrap_or("");
@@ -513,7 +513,7 @@ fn kill9_recovers() {
     // The kernel released the lock and WAL survived: a new recorder recovers both.
     let again = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
     assert!(again.status.success(), "record after SIGKILL: {}", String::from_utf8_lossy(&again.stderr));
-    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let status = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
     let s = String::from_utf8_lossy(&status.stdout);
     assert!(!s.contains("OPEN/interrupted"), "recovery must close the interrupted session: {s}");
 }

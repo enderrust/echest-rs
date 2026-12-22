@@ -115,7 +115,7 @@ fn burst_accounting() {
     let out = output_with_timeout(&mut cmd, 30);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    let (_, status, _) = run(&["status", "--db", &_db, "--json"]);
+    let (_, status, _) = run(&["status", "--db", &_db, "--json", "--integrity"]);
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
     let (_, timeline, _) = run(&["timeline", "--db", &_db, "--json", "--kind", "workspace", "--limit", "200000"]);
     let received = timeline.matches("\"source\":\"hyprland\"").count() as i64;
@@ -151,7 +151,7 @@ fn process_churn() {
     let status = child.wait().expect("wait recorder");
     dog.disarm();
     assert!(status.success(), "recorder must survive churn");
-    let (_, status, _) = run(&["status", "--db", &db, "--json"]);
+    let (_, status, _) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
     let (_, timeline, _) = run(&["timeline", "--db", &db, "--json", "--limit", "500000"]);
     let needle = format!("comm={comm}");
@@ -219,7 +219,7 @@ fn disk_full_backs_off() {
     assert!(errors >= 1, "expected throttled storage errors, got {errors}: {stderr}");
     assert!(stderr.contains("backing off"), "storage errors must back off: {stderr}");
     // The dropped rows must be honestly recorded in the session, not just stdout.
-    let (ok, status, serr) = run(&["status", "--db", &db, "--json"]);
+    let (ok, status, serr) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok, "{status} {serr}");
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
     let dropped = json_int_sum(&status, "\"dropped_events\":");
@@ -246,7 +246,7 @@ fn sigkill_mid_run_recovers_wal() {
     dog.disarm();
     assert!(!killed.success(), "SIGKILL must not look like a clean exit");
     // Status sees rows that were only in the WAL (no graceful checkpoint).
-    let (ok, status, serr) = run(&["status", "--db", &db, "--json"]);
+    let (ok, status, serr) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok, "{status} {serr}");
     assert!(status.contains("\"integrity_check\":\"ok\""), "after SIGKILL: {status}");
     let rows = json_int_sum(&status, "\"metrics\":") + json_int_sum(&status, "\"events\":");
@@ -255,7 +255,7 @@ fn sigkill_mid_run_recovers_wal() {
     // The next writer holds the lock, so it may safely reconcile the open session.
     let (again_ok, _again_out, again_err) = run_timeout(&["record", "--db", &db, "--seconds", "1"], 20);
     assert!(again_ok, "recovery record failed: {again_err}");
-    let (ok2, status2, serr2) = run(&["status", "--db", &db, "--json"]);
+    let (ok2, status2, serr2) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok2, "{status2} {serr2}");
     assert!(status2.contains("\"integrity_check\":\"ok\""), "{status2}");
     assert!(!status2.contains("\"ended_at_unix_ns\":null"), "interrupted session must be reconciled: {status2}");
@@ -281,7 +281,7 @@ fn second_recorder_rejected_by_flock() {
     let st = first.wait().expect("wait first recorder");
     dog.disarm();
     assert!(st.success(), "first recorder must shut down cleanly on SIGTERM");
-    let (ok, status, serr) = run(&["status", "--db", &db, "--json"]);
+    let (ok, status, serr) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok, "{status} {serr}");
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
 }
@@ -325,7 +325,7 @@ fn rotation_size_cap_bounds_db() {
     assert!(!stderr.contains("panic"), "{stderr}");
     assert!(stdout.matches("session rotated").count() >= 2, "expected multiple rotations: {stdout}");
     assert!(stdout.contains("over size cap"), "size cap was never exercised: {stdout}");
-    let (ok, status, serr) = run(&["status", "--db", &db, "--json"]);
+    let (ok, status, serr) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok, "{status} {serr}");
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
     let sessions = status.matches("\"id\":").count();

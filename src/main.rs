@@ -759,19 +759,20 @@ fn json_num(v: Option<f64>) -> String {
 }
 fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db_readonly(path)?;
-    // Full integrity_check scans every page (slow on a large DB); quick_check
-    // is the default for a health probe, --integrity requests the full scan.
-    let pragma = if full_integrity { "PRAGMA integrity_check" } else { "PRAGMA quick_check" };
-    // The pragma yields one row per problem: keep them all, not just the first.
-    let integ: String = {
-        let mut st = conn.prepare(pragma)?;
+    // Integrity scans read every page (full) or most of it (quick): a routine
+    // status probe must not pay that on a large DB. Only --integrity runs one.
+    let integ: String = if full_integrity {
+        // The pragma yields one row per problem: keep them all, not just the first.
+        let mut st = conn.prepare("PRAGMA integrity_check")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut all = Vec::new();
         for r in rows { all.push(r?); }
         all.join("; ")
+    } else {
+        "skipped".to_string()
     };
-    let corrupt = integ != "ok";
-    let integ_mode = if full_integrity { "full" } else { "quick" };
+    let corrupt = full_integrity && integ != "ok";
+    let integ_mode = if full_integrity { "full" } else { "skipped" };
     type SessionRow = (i64, i64, Option<i64>, i64, i64, i64, i64); // id,start,end,dropped,inserted,metrics,events
     let mut sessions: Vec<SessionRow> = Vec::new();
     let counts = |sql: &str| -> Result<HashMap<i64, i64>, Box<dyn std::error::Error>> {
@@ -781,14 +782,22 @@ fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<d
         for r in rows { let (id, n) = r?; map.insert(id, n); }
         Ok(map)
     };
-    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics GROUP BY session_id")?;
-    let ecounts = counts("SELECT session_id,COUNT(*) FROM events GROUP BY session_id")?;
+    // Ended sessions already store their row counts in inserted_samples; only
+    // the OPEN session's counters can lag, so only it needs a real COUNT.
+    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
+    let ecounts = counts("SELECT session_id,COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     {
         let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
         for r in rows {
             let (id, started, ended, dropped, inserted) = r?;
-            let (mc, ec) = (mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0));
+            // Counts exist only for the OPEN session (the one with lagging
+            // counters); ended sessions are summarized from inserted_samples.
+            let (mc, ec) = if ended.is_none() {
+                (mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0))
+            } else {
+                (0, 0)
+            };
             // An OPEN session's stored counters lag until the next checkpoint;
             // show the actual row count so live health is never reported as 0.
             let shown_inserted = if ended.is_none() { mc + ec } else { inserted };
