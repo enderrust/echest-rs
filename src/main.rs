@@ -501,12 +501,17 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
     Ok(conn)
 }
-fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
     // Immediate: take the write lock up front under busy_timeout instead of
     // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let wall = now_ns();
     let mut n = 0;
+    // A periodic counter checkpoint rides this transaction instead of paying
+    // its own commit + fsync.
+    if let Some((dropped, inserted)) = counters {
+        tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session])?;
+    }
     {
         let mut sm = tx.prepare_cached("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
         let mut se = tx.prepare_cached("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES(?1,?2,?3,?4,?5,?6)")?;
@@ -549,19 +554,21 @@ fn drain_events(rx: &Receiver<EventMsg>, origin: Instant) -> Vec<(i64, Obs)> {
     }
     out
 }
-struct WriteState { inserted: u64, dropped: u64, retry_at: Instant, backoff: Duration }
+struct WriteState { inserted: u64, dropped: u64, retry_at: Instant, backoff: Duration, pending_counters: Option<(i64, i64)> }
 impl WriteState {
-    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1) } }
+    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1), pending_counters: None } }
     /// Persist a batch, or count it dropped. On storage failure (disk full,
     /// I/O error) retries back off 1s→60s instead of failing every tick:
     /// the recorder stays alive and honest, the error is printed per attempt.
     fn try_insert(&mut self, conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) {
         let now = Instant::now();
+        let counters = self.pending_counters.take();
         if now < self.retry_at {
             self.dropped += rows.len() as u64;
+            if counters.is_some() { self.pending_counters = counters; } // retry with the next batch
             return;
         }
-        match insert_batch(conn, session, rows) {
+        match insert_batch(conn, session, rows, counters) {
             Ok(n) => {
                 self.inserted += n as u64;
                 self.backoff = Duration::from_secs(1);
@@ -570,6 +577,7 @@ impl WriteState {
             Err(e) => {
                 eprintln!("storage error (rows not persisted, backing off {}s): {e}", self.backoff.as_secs());
                 self.dropped += rows.len() as u64;
+                if counters.is_some() { self.pending_counters = counters; }
                 self.retry_at = now + self.backoff;
                 self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
             }
@@ -712,9 +720,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         // reports a running session as inserted=0/dropped=0 for hours.
         if last_checkpoint.elapsed() >= Duration::from_secs(60) {
             let session_dropped = (dropped.load(Ordering::Relaxed) - dropped_baseline) + writes.dropped;
-            if let Err(e) = conn.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![session_dropped as i64, writes.inserted as i64, session]) {
-                eprintln!("checkpoint error: {e}");
-            }
+            // Applied by the next insert_batch transaction: no extra commit.
+            writes.pending_counters = Some((session_dropped as i64, writes.inserted as i64));
             last_checkpoint = Instant::now();
         }
         // drain reader events (bounded queue: overflow counted, never silent)
