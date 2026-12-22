@@ -4,7 +4,7 @@
 
 mod tui;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_m_quality ON metrics(session_id,metric,quality);
 ";
 
 // ---------- time ----------
@@ -958,7 +959,9 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     // Streamed straight from the cursor: a weeks-old session must not need
     // a whole-session Vec in memory just to print a report.
     let by_t = {
-        let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
+        // GLOB (not LIKE) uses idx_m's metric range; cpu_totals keys by elapsed,
+        // so SQL ORDER BY would only add a sort.
+        let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric GLOB 'cpu.*_ticks' AND value IS NOT NULL")?;
         let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
         cpu_totals(rows)?
     };
@@ -978,18 +981,30 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     // Memory low-water mark, with when it happened.
     // Latest non-null total (not the first sample): hotplug changes it, and a
     // missing total must not silently suppress the whole memory section.
-    if let Ok((mn, tot, at)) = conn.query_row("SELECT (SELECT MIN(value) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1),(SELECT elapsed_ns FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY value ASC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<i64>>(2)?))) {
-        if let (Some(mn), Some(tot), Some(at)) = (mn, tot, at) {
-            if tot > 0.0 {
-                println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
-                if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
-            }
+    let total: Option<f64> = conn.query_row("SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1", params![session], |r| r.get(0)).optional()?;
+    // One streamed pass finds the low-water mark and when it happened; the old
+    // MIN(value) plus ORDER BY value ASC LIMIT 1 scanned the same rows twice.
+    let mut low: Option<(f64, i64)> = None;
+    {
+        let mut st = conn.prepare("SELECT elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL")?;
+        let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        for r in rows {
+            let (at, v) = r?;
+            if low.is_none_or(|(mn, _)| v < mn) { low = Some((v, at)); }
+        }
+    }
+    if let (Some((mn, at)), Some(tot)) = (low, total) {
+        if tot > 0.0 {
+            println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
+            if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
         }
     }
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
     {
         let (peaks, disk_flags) = {
-            let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY labels,metric,elapsed_ns")?;
+            // idx_m order (metric, elapsed); labels are not needed for the sort
+            // and forced a temp b-tree.
+            let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY metric,elapsed_ns")?;
             let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
             peak_rates(rows)?
         };
