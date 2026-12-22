@@ -2,6 +2,7 @@
 //! Std-only collectors + one blocking Hyprland reader thread + SQLite.
 //! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
 
+#[cfg(feature = "tui")]
 mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1365,11 +1366,17 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "echest <record|status|timeline|report|prune|watch|tui|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
+const USAGE: &str = "echest <record|status|timeline|report|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
+#[cfg(feature = "tui")]
+const USAGE_TUI: &str = "\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 const DEFAULT_ROTATE_SECONDS: u64 = 86_400; // rotate sessions daily by default
 const DEFAULT_MAX_DB_MB: u64 = 512;
 fn print_usage(to_stderr: bool) {
-    if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
+    #[cfg(feature = "tui")]
+    let usage = format!("{USAGE}{USAGE_TUI}");
+    #[cfg(not(feature = "tui"))]
+    let usage = USAGE.to_string();
+    if to_stderr { eprintln!("{usage}"); } else { println!("{usage}"); }
 }
 fn usage() -> ! {
     print_usage(true);
@@ -1474,6 +1481,7 @@ fn main() {
         "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
+        #[cfg(feature = "tui")]
         "tui" => {
             validate_args(&args, &["db", "session", "since", "until", "metric", "kind"]);
             let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if !s.is_finite() || s < 0.0 { usage_err(&format!("{name} must be a finite number >= 0")) } else { (s * 1e9) as i64 });
