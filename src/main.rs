@@ -25,20 +25,20 @@ extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst); }
 const SCHEMA_VERSION: i64 = 1;
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INTEGER PRIMARY KEY,
   started_at_unix_ns INTEGER NOT NULL,
   ended_at_unix_ns INTEGER,
   schema_version INTEGER NOT NULL,
   dropped_samples INTEGER NOT NULL DEFAULT 0,
   inserted_samples INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS metrics(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INTEGER PRIMARY KEY,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '',
   quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INTEGER PRIMARY KEY,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
@@ -507,6 +507,59 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
     Ok(conn)
 }
+/// 100 rows x 8 columns stays far below SQLITE_MAX_VARIABLE_NUMBER.
+const INSERT_CHUNK: usize = 100;
+fn value_groups(n: usize, cols: usize) -> String {
+    let mut sql = String::with_capacity(n * (cols * 3 + 3));
+    for i in 0..n {
+        if i > 0 { sql.push(','); }
+        sql.push('(');
+        for c in 0..cols {
+            if c > 0 { sql.push(','); }
+            let _ = write!(sql, "?{}", i * cols + c + 1);
+        }
+        sql.push(')');
+    }
+    sql
+}
+fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+    let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Metric { .. }).then_some((*e, r))).collect();
+    let mut n = 0;
+    for chunk in selected.chunks(INSERT_CHUNK) {
+        let mut sql = String::from("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES ");
+        sql.push_str(&value_groups(chunk.len(), 8));
+        let mut st = tx.prepare(&sql)?;
+        let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 8);
+        for (elapsed, r) in chunk {
+            if let Obs::Metric { metric, value, unit, quality, labels } = *r {
+                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(metric); vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
+            }
+        }
+        st.execute(rusqlite::params_from_iter(vals))?;
+        n += chunk.len();
+    }
+    Ok(n)
+}
+fn insert_events(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+    let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Event { .. }).then_some((*e, r))).collect();
+    let mut n = 0;
+    for chunk in selected.chunks(INSERT_CHUNK) {
+        let mut sql = String::from("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES ");
+        sql.push_str(&value_groups(chunk.len(), 6));
+        let mut st = tx.prepare(&sql)?;
+        let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 6);
+        for (elapsed, r) in chunk {
+            if let Obs::Event { kind, source, payload } = *r {
+                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(kind); vals.push(source); vals.push(payload);
+            }
+        }
+        st.execute(rusqlite::params_from_iter(vals))?;
+        n += chunk.len();
+    }
+    Ok(n)
+}
 fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
     // Immediate: take the write lock up front under busy_timeout instead of
     // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
@@ -518,22 +571,8 @@ fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counte
     if let Some((dropped, inserted)) = counters {
         tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session])?;
     }
-    {
-        let mut sm = tx.prepare_cached("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
-        let mut se = tx.prepare_cached("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES(?1,?2,?3,?4,?5,?6)")?;
-        for (elapsed, r) in rows {
-            match r {
-                Obs::Metric { metric, value, unit, quality, labels } => {
-                    sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
-                    n += 1;
-                }
-                Obs::Event { kind, source, payload } => {
-                    se.execute(params![session, elapsed, wall, kind, source, payload])?;
-                    n += 1;
-                }
-            }
-        }
-    }
+    n += insert_metrics(&tx, session, wall, rows)?;
+    n += insert_events(&tx, session, wall, rows)?;
     tx.commit()?;
     Ok(n)
 }
@@ -1611,6 +1650,17 @@ mod tests {
         assert_eq!(label_value(l, "comm"), Some("weird_name"));
         assert_eq!(label_value(l, "nope"), None);
         assert_eq!(label_value("comm=a=b", "comm"), Some("a=b"));
+    }
+    #[test]
+    fn value_groups_numbers_parameters() {
+        assert_eq!(value_groups(0, 8), "");
+        assert_eq!(value_groups(1, 3), "(?1,?2,?3)");
+        assert_eq!(value_groups(2, 2), "(?1,?2),(?3,?4)");
+    }
+    #[test]
+    fn sqlite_uri_escapes_path() {
+        assert_eq!(sqlite_uri(Path::new("/tmp/a b?#.db"), "ro").unwrap(), "file:/tmp/a%20b%3F%23.db?mode=ro");
+        assert_eq!(sqlite_uri(Path::new("/data/echest.db"), "ro").unwrap(), "file:/data/echest.db?mode=ro");
     }
     #[test]
     fn meminfo_bytes() {
