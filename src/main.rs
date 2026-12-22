@@ -452,7 +452,10 @@ fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if v > SCHEMA_VERSION { return Err(format!("unsupported schema version {v}").into()); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "FULL")?; // batch commits ~1s: durability cost negligible (see findings)
+    // WAL + NORMAL: a process crash (SIGKILL, panic) keeps every committed
+    // transaction; only a power loss can drop the last commits. Writes are
+    // batched ~1/s, so FULL's per-commit fsync bought little but cost a lot.
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.execute_batch(SCHEMA_V1)?; // IF NOT EXISTS: also adds new indexes to old DBs
     // Repair drift instead of trusting user_version alone: an old or partial
     // DB can exist while user_version is still 0.
@@ -481,7 +484,7 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
     Ok(conn)
 }
-fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) -> rusqlite::Result<usize> {
+fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
     // Immediate: take the write lock up front under busy_timeout instead of
     // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -490,8 +493,7 @@ fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Ob
     {
         let mut sm = tx.prepare_cached("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
         let mut se = tx.prepare_cached("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES(?1,?2,?3,?4,?5,?6)")?;
-        let elapsed = origin.elapsed().as_nanos() as i64;
-        for r in rows {
+        for (elapsed, r) in rows {
             match r {
                 Obs::Metric { metric, value, unit, quality, labels } => {
                     sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
@@ -518,11 +520,13 @@ fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn s
 /// Drain already-queued reader-thread events without blocking. Bounded:
 /// under sustained producer load the channel may never be empty, and an
 /// unbounded drain would starve the write/sleep step.
-fn drain_events(rx: &Receiver<EventMsg>) -> Vec<Obs> {
+fn drain_events(rx: &Receiver<EventMsg>, origin: Instant) -> Vec<(i64, Obs)> {
     let mut out = Vec::new();
     for _ in 0..1024 {
         match rx.try_recv() {
-            Ok((kind, source, payload, _)) => out.push(ev(&kind, source, payload)),
+            // Stamp with arrival time, not flush time: buffering must not
+            // collapse samples from different ticks onto one elapsed value.
+            Ok((kind, source, payload, at)) => out.push((at.saturating_duration_since(origin).as_nanos() as i64, ev(&kind, source, payload))),
             Err(_) => break,
         }
     }
@@ -534,13 +538,13 @@ impl WriteState {
     /// Persist a batch, or count it dropped. On storage failure (disk full,
     /// I/O error) retries back off 1s→60s instead of failing every tick:
     /// the recorder stays alive and honest, the error is printed per attempt.
-    fn try_insert(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) {
+    fn try_insert(&mut self, conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) {
         let now = Instant::now();
         if now < self.retry_at {
             self.dropped += rows.len() as u64;
             return;
         }
-        match insert_batch(conn, session, origin, rows) {
+        match insert_batch(conn, session, rows) {
             Ok(n) => {
                 self.inserted += n as u64;
                 self.backoff = Duration::from_secs(1);
@@ -554,6 +558,17 @@ impl WriteState {
             }
         }
     }
+}
+/// Rows are buffered and committed at most once per interval: each commit is
+/// a WAL write + fsync, and per-event commits turned an event burst into a
+/// burst of fsyncs on the recorder thread. Events are still drained every
+/// tick, so the bounded queue keeps moving.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+fn flush_pending(writes: &mut WriteState, conn: &mut Connection, session: i64, pending: &mut Vec<(i64, Obs)>, last_flush: &mut Instant) {
+    if pending.is_empty() { return; }
+    writes.try_insert(conn, session, pending);
+    pending.clear();
+    *last_flush = Instant::now();
 }
 fn install_signals() {
     unsafe {
@@ -630,6 +645,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let mut dropped_seen: u64 = 0;
     let mut dropped_baseline: u64 = 0; // reader drops already attributed to earlier (rotated) sessions
     let mut last_checkpoint = Instant::now();
+    let mut pending: Vec<(i64, Obs)> = Vec::new();
+    let mut last_flush = Instant::now();
     let deadline = seconds.map(|s| origin + Duration::from_secs(s));
     println!("recording session={session} db={} (Ctrl-C to stop; echest --help for commands)", db_path.display());
 
@@ -638,15 +655,17 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         // Rotate sessions so one everlasting session cannot grow the DB without
         // bound: flush+close this session, prune by count and by size, reopen.
         if origin.elapsed() >= rotate_after {
-            let mut tail: Vec<Obs> = drain_events(&rx);
+            let now_elapsed = origin.elapsed().as_nanos() as i64;
+            let mut tail: Vec<(i64, Obs)> = std::mem::take(&mut pending);
+            tail.extend(drain_events(&rx, origin));
             let d = dropped.load(Ordering::Relaxed);
             if d > dropped_seen {
-                tail.push(ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen)));
+                tail.push((now_elapsed, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
                 dropped_seen = d;
             }
-            tail.extend(collect_if_due(&mut sched, &mut state));
-            tail.push(ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs())));
-            writes.try_insert(&mut conn, session, origin, &tail);
+            tail.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
+            tail.push((now_elapsed, ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs()))));
+            writes.try_insert(&mut conn, session, &tail);
             // A failed close (e.g. disk full) must not kill the recorder:
             // log it and rotate anyway; the row stays OPEN, which is honest.
             if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
@@ -672,6 +691,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             writes = WriteState::new();
             dropped_baseline = d;
             last_checkpoint = Instant::now();
+            last_flush = Instant::now();
             println!("session rotated: recording session={session}");
             continue;
         }
@@ -685,40 +705,49 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             last_checkpoint = Instant::now();
         }
         // drain reader events (bounded queue: overflow counted, never silent)
-        let mut rows: Vec<Obs> = drain_events(&rx);
+        let mut rows: Vec<(i64, Obs)> = drain_events(&rx, origin);
         let d = dropped.load(Ordering::Relaxed);
         if d > dropped_seen {
-            rows.push(ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen)));
+            rows.push((origin.elapsed().as_nanos() as i64, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
             dropped_seen = d;
         }
-        rows.extend(collect_if_due(&mut sched, &mut state));
-        if !rows.is_empty() {
-            writes.try_insert(&mut conn, session, origin, &rows);
-        }
+        let collected = collect_if_due(&mut sched, &mut state);
+        let el = origin.elapsed().as_nanos() as i64;
+        rows.extend(collected.into_iter().map(|o| (el, o)));
+        pending.extend(rows);
         // sleep till next collector deadline; hyprland arrival wakes instantly
         let next_due = sched.iter().map(|(_, _, n)| *n).min().unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         match rx.recv_timeout(tick_timeout(next_due)) {
-            Ok((kind, source, payload, _)) => {
-                let mut rows = vec![ev(&kind, source, payload)];
-                // Batch whatever else is already queued: one fsync per burst, not per event.
-                rows.extend(drain_events(&rx));
-                rows.extend(collect_if_due(&mut sched, &mut state));
-                writes.try_insert(&mut conn, session, origin, &rows);
+            Ok((kind, source, payload, at)) => {
+                pending.push((at.saturating_duration_since(origin).as_nanos() as i64, ev(&kind, source, payload)));
+                // Drain whatever else is queued into the same buffer: the
+                // commit is shared by the whole burst, not paid per event.
+                pending.extend(drain_events(&rx, origin));
             }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {}
+        }
+        let collected = collect_if_due(&mut sched, &mut state);
+        let el = origin.elapsed().as_nanos() as i64;
+        pending.extend(collected.into_iter().map(|o| (el, o)));
+        if last_flush.elapsed() >= FLUSH_INTERVAL {
+            flush_pending(&mut writes, &mut conn, session, &mut pending, &mut last_flush);
         }
     }
     // Settle: a reader thread may complete a send just after the first drain.
-    let mut tail: Vec<Obs> = drain_events(&rx);
+    let mut tail: Vec<(i64, Obs)> = std::mem::take(&mut pending);
+    tail.extend(drain_events(&rx, origin));
     std::thread::sleep(Duration::from_millis(20));
-    tail.extend(drain_events(&rx));
-    tail.extend(collect_if_due(&mut sched, &mut state));
-    writes.try_insert(&mut conn, session, origin, &tail);
+    tail.extend(drain_events(&rx, origin));
+    let collected = collect_if_due(&mut sched, &mut state);
+    let el = origin.elapsed().as_nanos() as i64;
+    tail.extend(collected.into_iter().map(|o| (el, o)));
+    writes.try_insert(&mut conn, session, &tail);
     let total_dropped = dropped.load(Ordering::Relaxed);
     let session_dropped = total_dropped - dropped_baseline;
     // Built after the tail insert, so it reports what actually landed.
     let stopped = ev("recorder_stopped", "core", format!("inserted={} dropped_events={session_dropped} storage_dropped={}", writes.inserted, writes.dropped));
-    writes.try_insert(&mut conn, session, origin, &[stopped]);
+    writes.try_insert(&mut conn, session, &[(origin.elapsed().as_nanos() as i64, stopped)]);
     let inserted = writes.inserted;
     let all_dropped = session_dropped + writes.dropped;
     let close = finish_session(&conn, session, all_dropped, inserted);
