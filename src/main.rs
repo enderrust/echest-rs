@@ -737,7 +737,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         pending.extend(rows);
         // sleep till next collector deadline; hyprland arrival wakes instantly
         let next_due = sched.iter().map(|(_, _, n)| *n).min().unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
-        match rx.recv_timeout(tick_timeout(next_due)) {
+        let wait = tick_timeout(next_due);
+        match rx.recv_timeout(wait) {
             Ok((kind, source, payload, at)) => {
                 pending.push((at.saturating_duration_since(origin).as_nanos() as i64, ev(&kind, source, payload)));
                 // Drain whatever else is queued into the same buffer: the
@@ -745,7 +746,9 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
                 pending.extend(drain_events(&rx, origin));
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {}
+            // Reader threads are gone: wait out the tick instead of spinning
+            // recv() on a disconnected channel at 100% CPU.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
         }
         let collected = collect_if_due(&mut sched, &mut state);
         let el = origin.elapsed().as_nanos() as i64;
@@ -782,6 +785,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
 }
 /// Sleep until the next collector is due (clamped), instead of a flat 100ms
 /// tick: idle wakeups drop from 10/s to at most ~1/s, Hyprland still wakes instantly.
+/// The 1s ceiling stays because a signal only sets STOP; the channel wait cannot
+/// be woken by it (no self-pipe), so this bounds shutdown latency to ~1s.
 fn tick_timeout(next: Instant) -> Duration {
     next.duration_since(Instant::now()).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
