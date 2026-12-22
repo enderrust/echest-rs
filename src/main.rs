@@ -604,9 +604,13 @@ fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) 
 /// A crashed/killed recorder leaves its session OPEN. Holding the lock proves
 /// no recorder is running, so close such sessions with their last observed time.
 fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
+    // Last wall time by elapsed_ns, not MAX(wall): idx_m_time/idx_e are
+    // (session_id,elapsed_ns), so this is an index seek per open session
+    // instead of a full scan of every row. The COUNT only runs when the
+    // stored counter is missing (inserted_samples=0).
     conn.execute("UPDATE sessions SET ended_at_unix_ns=COALESCE(
-        (SELECT MAX(wall_unix_ns) FROM metrics WHERE session_id=sessions.id),
-        (SELECT MAX(wall_unix_ns) FROM events WHERE session_id=sessions.id),
+        (SELECT wall_unix_ns FROM metrics WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
+        (SELECT wall_unix_ns FROM events WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
         started_at_unix_ns),
       inserted_samples=CASE WHEN inserted_samples=0 THEN
         (SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
