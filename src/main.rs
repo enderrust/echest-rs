@@ -1133,26 +1133,45 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
 }
 /// Delete oldest sessions until db+wal fits `max_bytes`. Never deletes the
 /// last remaining session (a recorder with zero sessions has nothing to show).
+/// Deletes are batched and reclaimed once: a VACUUM per deleted session made
+/// pruning O(sessions) full DB rewrites. The post-VACUUM size is estimated
+/// from the freelist so we stop at the cap instead of deleting to the last
+/// session; a failed reclaim is an error, never silent success.
 fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Result<usize, Box<dyn std::error::Error>> {
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal = PathBuf::from(wal_os);
     let file_size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let total_size = || file_size(db_path) + file_size(&wal);
     let mut pruned = 0;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     loop {
-        // Deletes never shrink db/WAL by themselves: reclaim, then re-measure.
-        // Measuring first would keep deleting down to the last session.
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        if count <= 1 || file_size(db_path) + file_size(&wal) <= max_bytes { break; }
+        if count <= 1 || total_size() <= max_bytes { break; }
         let oldest: i64 = conn.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0))?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM metrics WHERE session_id=?1", params![oldest])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", params![oldest])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", params![oldest])?;
         tx.commit()?;
-        conn.execute_batch("VACUUM;")?; // propagate: a failed reclaim must not look like success
         pruned += 1;
+        // Estimate the post-VACUUM size: live pages + WAL. This is what stops
+        // the loop before it deletes every session just because the file has
+        // not shrunk yet.
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let estimate = (page_count - free).max(0) * page_size + file_size(&wal) as i64;
+        if estimate <= max_bytes as i64 { break; }
+    }
+    if pruned > 0 {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute_batch("VACUUM;")?; // propagate: a failed reclaim must not look like success
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        if count > 1 && total_size() > max_bytes {
+            return Err(format!("retention: still over size cap after VACUUM ({} > {max_bytes} bytes, {count} sessions)", total_size()).into());
+        }
     }
     Ok(pruned)
 }
