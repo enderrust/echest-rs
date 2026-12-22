@@ -97,39 +97,55 @@ enum Key {
 /// modified-arrow sequences (ESC [ 1;5A etc.) are understood.
 struct InputParser {
     buf: Vec<u8>,
+    pos: usize, // consumed prefix of buf; compacted once it passes half
     pending_since: Option<Instant>,
 }
 impl Default for InputParser {
     fn default() -> Self { Self::new() }
 }
 impl InputParser {
-    fn new() -> Self { Self { buf: Vec::new(), pending_since: None } }
+    fn new() -> Self { Self { buf: Vec::new(), pos: 0, pending_since: None } }
+    /// Unconsumed bytes. A cursor instead of draining from the front keeps
+    /// parsing a large paste linear instead of O(n^2).
+    fn pending(&self) -> &[u8] { &self.buf[self.pos..] }
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos > self.buf.len() / 2 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
     fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
-            if self.buf.is_empty() { break; }
+            if self.pending().is_empty() { break; }
             match self.parse_one() {
                 Some(k) => out.push(k),
                 None => break, // incomplete sequence: wait for more bytes
             }
         }
-        if self.buf.len() > 64 {
+        if self.pending().len() > 64 {
             // Hostile/incomplete sequence: never grow or rescan without bound.
             self.buf.clear();
+            self.pos = 0;
             out.push(Key::Other);
         }
         // Refresh the deadline on every new byte: a sequence trickling in must
         // not be flushed mid-way.
-        self.pending_since = if self.buf.is_empty() { None } else { Some(Instant::now()) };
+        self.pending_since = if self.pending().is_empty() { None } else { Some(Instant::now()) };
         out
     }
     /// After a timeout, a lone ESC is a real Esc key; other partial junk is Other.
     fn flush_expired(&mut self, now: Instant) -> Vec<Key> {
         match self.pending_since {
-            Some(s) if now.duration_since(s) >= Duration::from_millis(50) && !self.buf.is_empty() => {
-                let was_lone_esc = self.buf == [27];
+            Some(s) if now.duration_since(s) >= Duration::from_millis(50) && !self.pending().is_empty() => {
+                let was_lone_esc = self.pending() == [27];
                 self.buf.clear();
+                self.pos = 0;
                 self.pending_since = None;
                 vec![if was_lone_esc { Key::Esc } else { Key::Other }]
             }
@@ -138,43 +154,50 @@ impl InputParser {
     }
     #[cfg(test)]
     fn flush_all(&mut self) -> Vec<Key> {
-        if self.buf.is_empty() { return Vec::new(); }
-        let was_lone_esc = self.buf == [27];
+        if self.pending().is_empty() { return Vec::new(); }
+        let was_lone_esc = self.pending() == [27];
         self.buf.clear();
+        self.pos = 0;
         self.pending_since = None;
         vec![if was_lone_esc { Key::Esc } else { Key::Other }]
     }
     /// Parse one complete key from the front of the buffer; None = need more bytes.
     fn parse_one(&mut self) -> Option<Key> {
-        let b = *self.buf.first()?;
+        let b = *self.pending().first()?;
         match b {
-            3 => { self.buf.drain(..1); Some(Key::CtrlC) }
-            16 => { self.buf.drain(..1); Some(Key::CtrlP) }
-            21 => { self.buf.drain(..1); Some(Key::PageUp) }   // Ctrl-U
-            4 => { self.buf.drain(..1); Some(Key::PageDown) } // Ctrl-D
-            b'\r' | b'\n' => { self.buf.drain(..1); Some(Key::Enter) }
-            b'\t' => { self.buf.drain(..1); Some(Key::Tab) }
-            127 | 8 => { self.buf.drain(..1); Some(Key::Backspace) }
+            3 => { self.consume(1); Some(Key::CtrlC) }
+            16 => { self.consume(1); Some(Key::CtrlP) }
+            21 => { self.consume(1); Some(Key::PageUp) }   // Ctrl-U
+            4 => { self.consume(1); Some(Key::PageDown) } // Ctrl-D
+            b'\r' | b'\n' => { self.consume(1); Some(Key::Enter) }
+            b'\t' => { self.consume(1); Some(Key::Tab) }
+            127 | 8 => { self.consume(1); Some(Key::Backspace) }
             27 => {
-                if self.buf.len() < 2 { return None; }
-                if self.buf[1] == b'[' {
+                if self.pending().len() < 2 { return None; }
+                if self.pending()[1] == b'[' {
                     // SGR mouse: ESC [ < code ; x ; y M/m
-                    if self.buf.len() >= 3 && self.buf[2] == b'<' {
-                        let end = self.buf.iter().position(|&c| c == b'M' || c == b'm')?;
-                        let body = std::str::from_utf8(&self.buf[3..end]).unwrap_or("");
-                        let mut parts = body.split(';');
-                        let code: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let x: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let y: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        let release = self.buf[end] == b'm';
-                        self.buf.drain(..=end);
+                    if self.pending().len() >= 3 && self.pending()[2] == b'<' {
+                        let (end, code, x, y, release) = {
+                            let seq = self.pending();
+                            let end = seq.iter().position(|&c| c == b'M' || c == b'm')?;
+                            let body = std::str::from_utf8(&seq[3..end]).unwrap_or("");
+                            let mut parts = body.split(';');
+                            let code: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let x: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let y: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            (end, code, x, y, seq[end] == b'm')
+                        };
+                        self.consume(end + 1);
                         return Some(Key::Mouse { code, x, y, release });
                     }
-                    let mut j = 2;
-                    while j < self.buf.len() && !(0x40..=0x7e).contains(&self.buf[j]) { j += 1; }
-                    if j >= self.buf.len() { return None; }
-                    let s = std::str::from_utf8(&self.buf[2..=j]).unwrap_or("").to_string();
-                    self.buf.drain(..=j);
+                    let (s, n) = {
+                        let seq = self.pending();
+                        let mut j = 2;
+                        while j < seq.len() && !(0x40..=0x7e).contains(&seq[j]) { j += 1; }
+                        if j >= seq.len() { return None; }
+                        (std::str::from_utf8(&seq[2..=j]).unwrap_or("").to_string(), j + 1)
+                    };
+                    self.consume(n);
                     // Final byte decides; modifier params (1;5 etc.) are ignored.
                     return Some(match s.chars().last() {
                         Some('A') => Key::Up,
@@ -191,35 +214,36 @@ impl InputParser {
                         _ => Key::Other,
                     });
                 }
-                if self.buf[1] == b'O' {
-                    if self.buf.len() < 3 { return None; }
-                    let c = self.buf[2];
-                    self.buf.drain(..3);
+                if self.pending()[1] == b'O' {
+                    if self.pending().len() < 3 { return None; }
+                    let c = self.pending()[2];
+                    self.consume(3);
                     return Some(match c { b'A' => Key::Up, b'B' => Key::Down, b'H' => Key::Home, b'F' => Key::End, _ => Key::Other });
                 }
-                self.buf.drain(..1);
+                self.consume(1);
                 Some(Key::Esc)
             }
-            b if b < 0x20 => { self.buf.drain(..1); Some(Key::Other) }
+            b if b < 0x20 => { self.consume(1); Some(Key::Other) }
             _ => {
-                // One UTF-8 char; incomplete trailing char waits for more bytes.
-                let s = match std::str::from_utf8(&self.buf) {
-                    Ok(s) => s.to_string(),
-                    Err(e) if e.error_len().is_none() => {
-                        // Could be valid prefix so far: decode what's valid, hold the rest.
-                        let valid = e.valid_up_to();
-                        if valid == 0 { return None; }
-                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
-                    }
-                    Err(e) => {
-                        let valid = e.valid_up_to();
-                        if valid == 0 { self.buf.drain(..1); return Some(Key::Other); }
-                        std::str::from_utf8(&self.buf[..valid]).unwrap_or("").to_string()
+                // One UTF-8 char; decode at most 4 bytes and hold an incomplete
+                // trailing char until more arrive. No owned String per key.
+                let mut invalid = false;
+                let parsed: Option<(char, usize)> = {
+                    let view = self.pending();
+                    let take = view.len().min(4);
+                    match std::str::from_utf8(&view[..take]) {
+                        Ok(s) => s.chars().next().map(|c| (c, c.len_utf8())),
+                        Err(e) if e.valid_up_to() > 0 => {
+                            let valid = e.valid_up_to();
+                            std::str::from_utf8(&view[..valid]).ok().and_then(|s| s.chars().next()).map(|c| (c, c.len_utf8()))
+                        }
+                        Err(e) if e.error_len().is_none() => return None,
+                        Err(_) => { invalid = true; None }
                     }
                 };
-                let c = s.chars().next()?;
-                let n = c.len_utf8();
-                self.buf.drain(..n);
+                if invalid { self.consume(1); return Some(Key::Other); }
+                let (c, n) = parsed?;
+                self.consume(n);
                 Some(Key::Char(c))
             }
         }
@@ -251,20 +275,28 @@ const THEMES: &[Theme] = &[
     Theme { name: "Sunset", accent: (255, 110, 64), accent2: (255, 45, 120), cpu: (255, 160, 0), mem: (255, 220, 120), disk: (255, 80, 80), proc: (255, 200, 80), net: (255, 140, 180) },
     Theme { name: "Mono", accent: (220, 220, 220), accent2: (140, 140, 140), cpu: (200, 200, 200), mem: (170, 170, 170), disk: (230, 230, 230), proc: (150, 150, 150), net: (190, 190, 190) },
 ];
-fn rgb_fg(c: (u8, u8, u8)) -> String { format!("\x1b[38;2;{};{};{}m", c.0, c.1, c.2) }
-fn rgb_bg(c: (u8, u8, u8)) -> String { format!("\x1b[48;2;{};{};{}m", c.0, c.1, c.2) }
+fn push_fg(out: &mut String, c: (u8, u8, u8)) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\x1b[38;2;{};{};{}m", c.0, c.1, c.2);
+}
+fn push_bg(out: &mut String, c: (u8, u8, u8)) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\x1b[48;2;{};{};{}m", c.0, c.1, c.2);
+}
+fn rgb_fg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_fg(&mut s, c); s }
+fn rgb_bg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_bg(&mut s, c); s }
 fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
     let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round().clamp(0.0, 255.0) as u8;
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 /// Per-character truecolor gradient with a moving phase (animated header).
 fn gradient_text(plain: &str, width: usize, phase: usize, theme: &Theme) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(width * 20 + 4);
     let span = (width * 2).max(1);
     for (i, ch) in plain.chars().take(width).enumerate() {
         let p = ((i + phase) % span) as f64 / width.max(1) as f64;
         let f = if p <= 1.0 { p } else { 2.0 - p };
-        out.push_str(&rgb_fg(lerp(theme.accent, theme.accent2, f)));
+        push_fg(&mut out, lerp(theme.accent, theme.accent2, f));
         out.push(ch);
     }
     out.push_str("\x1b[0m");
@@ -304,50 +336,55 @@ struct Summary {
     top_procs: Vec<(String, f64)>,   // (comm, cpu ticks delta), desc, max 3
     cpu_buckets: Vec<f64>,
 }
-fn cpu_buckets(rows: &[TimelineRow]) -> Vec<f64> {
-    // Per-second CPU busy buckets from aggregate counters present in rows.
+/// One pass over CPU counter rows, shared by peak, buckets and severity.
+#[derive(Default)]
+struct CpuSeries {
+    busy: std::collections::BTreeMap<i64, f64>, // interval end elapsed -> busy fraction 0..1
+    intervals: Vec<(i64, i64, f64)>,            // (start, end, raw busy %) in time order
+}
+fn cpu_series(rows: &[TimelineRow]) -> CpuSeries {
     let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
     for r in rows {
         if r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
             if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
         }
     }
-    if cpu_rows.is_empty() { return Vec::new(); }
-    let by_t = match cpu_totals(cpu_rows.into_iter().map(Ok)) { Ok(m) => m, Err(_) => return Vec::new() };
+    let mut s = CpuSeries::default();
+    let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) else { return s };
     let pts: Vec<_> = by_t.iter().collect();
-    if pts.len() < 2 { return Vec::new(); }
-    let start = pts[0].0;
-    let mut buckets: Vec<f64> = Vec::new();
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-        let busy = if dt > 0.0 { (dt - di) / dt * 100.0 } else { 0.0 };
-        let idx = ((w[0].0 - start) / 1_000_000_000).max(0) as usize; // bucket = second the interval starts in
+        if dt > 0.0 {
+            let busy = (dt - di) / dt * 100.0;
+            s.busy.insert(*w[1].0, (busy / 100.0).clamp(0.0, 1.0));
+            s.intervals.push((*w[0].0, *w[1].0, busy));
+        } else {
+            // Keep the interval for the bucket layout (it contributes 0), as before.
+            s.intervals.push((*w[0].0, *w[1].0, 0.0));
+        }
+    }
+    s
+}
+fn cpu_buckets_from(cpu: &CpuSeries) -> Vec<f64> {
+    // Per-second CPU busy buckets from the precomputed intervals.
+    let Some(&(start, _, _)) = cpu.intervals.first() else { return Vec::new() };
+    let mut buckets: Vec<f64> = Vec::new();
+    for &(st, _, busy) in &cpu.intervals {
+        let idx = ((st - start) / 1_000_000_000).max(0) as usize; // bucket = second the interval starts in
         if idx >= buckets.len() { buckets.resize(idx + 1, 0.0); }
         buckets[idx] = buckets[idx].max(busy);
     }
     buckets
 }
-fn summarize(rows: &[TimelineRow]) -> Summary {
+#[cfg(test)]
+fn cpu_buckets(rows: &[TimelineRow]) -> Vec<f64> { cpu_buckets_from(&cpu_series(rows)) }
+fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
     let duration_s = rows.last().map(|r| r.elapsed as f64 / 1e9).unwrap_or(0.0);
-    // CPU peak interval (same counter math as report).
+    // CPU peak interval (same counter math as report), from the shared series.
     let mut cpu_peak: Option<(f64, i64)> = None;
-    {
-        let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
-        for r in rows {
-            if r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
-                if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
-            }
-        }
-        if let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) {
-            let pts: Vec<_> = by_t.iter().collect();
-            for w in pts.windows(2) {
-                let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-                if dt > 0.0 {
-                    let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
-                    if cpu_peak.is_none_or(|(p, _)| busy > p) { cpu_peak = Some((busy, *w[1].0)); }
-                }
-            }
-        }
+    for (&el, &frac) in &cpu.busy {
+        let busy = frac * 100.0;
+        if cpu_peak.is_none_or(|(p, _)| busy > p) { cpu_peak = Some((busy, el)); }
     }
     // Min by raw bytes (compare like with like), pct computed once total is known.
     // Latest total: hotplug changes it, and severity_maps also uses the last one.
@@ -373,8 +410,10 @@ fn summarize(rows: &[TimelineRow]) -> Summary {
     let mut deltas: Vec<(f64, String)> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
     deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
-    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets(rows) }
+    Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets_from(cpu) }
 }
+#[cfg(test)]
+fn summarize(rows: &[TimelineRow]) -> Summary { summarize_with_cpu(rows, &cpu_series(rows)) }
 fn type_matches(r: &TimelineRow, mode: TypeMode) -> bool {
     match mode {
         TypeMode::All => true,
@@ -382,8 +421,21 @@ fn type_matches(r: &TimelineRow, mode: TypeMode) -> bool {
         TypeMode::Events => !r.is_metric,
     }
 }
+#[cfg(test)]
 fn search_text(r: &TimelineRow) -> String {
     format!("{} {} {} {} {}", r.name, r.labels, r.source, r.payload, r.value.map(|v| v.to_string()).unwrap_or_default())
+}
+/// Lowercased search text written into one reused buffer: no intermediate
+/// format! String and no second allocation for to_lowercase().
+fn search_text_lower_into(r: &TimelineRow, buf: &mut String) {
+    use std::fmt::Write as _;
+    buf.clear();
+    for (i, field) in [&r.name, &r.labels, &r.source, &r.payload].into_iter().enumerate() {
+        if i > 0 { buf.push(' '); }
+        for c in field.chars() { buf.extend(c.to_lowercase()); }
+    }
+    buf.push(' ');
+    if let Some(v) = r.value { let _ = write!(buf, "{v}"); }
 }
 #[cfg(test)]
 fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
@@ -476,12 +528,15 @@ struct Loaded {
     session_open: bool,
     summary: Summary,
     rows: Vec<TimelineRow>,
-    hay: Vec<String>, // rows' search text, lowercased once: filtering must not re-allocate per keystroke
+    // Rows' search text, lowercased once: built on the first non-empty filter
+    // only, so an unfiltered reload never pays for it.
+    hay: Option<Vec<String>>,
     sev: Vec<f64>,    // severity per row, precomputed: severity_at per marker per frame was costly
+    row_text: Vec<Option<String>>, // formatted row text, filled lazily and dropped on reload
     truncated: bool,
 }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let empty = || Loaded { session: 0, session_open: false, summary: summarize(&[]), rows: Vec::new(), hay: Vec::new(), sev: Vec::new(), truncated: false };
+    let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), row_text: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
     if session == 0 { return Ok(empty()); }
     // A failed lookup must not render an unknown session as "live".
@@ -493,15 +548,18 @@ fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -
     // Summary always covers the whole session, not the filtered view. With no
     // filter active the rows are identical, so reuse them instead of loading
     // 50k rows a second time on every auto-refresh.
+    // One CPU pass feeds peak, buckets and severity maps.
     let (summary, sev_maps) = if *filter == TimelineFilter::default() {
-        (summarize(&rows), severity_maps(&rows))
+        let cpu = cpu_series(&rows);
+        (summarize_with_cpu(&rows, &cpu), severity_maps_with_cpu(&rows, &cpu))
     } else {
         let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
-        (summarize(&summary_rows), severity_maps(&summary_rows)) // cached: rebuild per frame would cap animation fps
+        let cpu = cpu_series(&summary_rows);
+        (summarize_with_cpu(&summary_rows, &cpu), severity_maps_with_cpu(&summary_rows, &cpu)) // cached: rebuild per frame would cap animation fps
     };
-    let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
     let sev = rows.iter().map(|r| severity_at(&sev_maps, r)).collect();
-    Ok(Loaded { session, session_open, summary, rows, hay, sev, truncated })
+    let row_text = vec![None; rows.len()];
+    Ok(Loaded { session, session_open, summary, rows, hay: None, sev, row_text, truncated })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -551,6 +609,7 @@ struct App {
     globe_zoom: f64,
     globe_auto: bool,
     globe_markers: Vec<(usize, usize, usize)>, // (x, y, row index): labels built on hover only
+    globe_grid: Vec<Option<(u8, u8, u8)>>,     // flat subcell canvas, resized once and reused
     last_mouse: Option<(u16, u16)>,
     palette_query: String,
     palette_index: usize,
@@ -559,15 +618,23 @@ struct App {
 }
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), last_mouse: None };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None };
         a.rebuild_view();
         a
     }
     fn rebuild_view(&mut self) {
-        // Uses the precomputed lowercase haystack: no per-row allocation per keystroke.
         let needle = self.filter_text.to_lowercase();
+        if !needle.is_empty() && self.loaded.hay.is_none() {
+            // First real filter: build the lowercase haystack now, in one buffer.
+            let mut buf = String::new();
+            let hay = self.loaded.rows.iter().map(|r| { search_text_lower_into(r, &mut buf); buf.clone() }).collect();
+            self.loaded.hay = Some(hay);
+        }
         let mode = self.type_mode;
-        self.view = self.loaded.rows.iter().enumerate().filter(|(i, r)| type_matches(r, mode) && (needle.is_empty() || self.loaded.hay[*i].contains(&needle))).map(|(i, _)| i).collect();
+        let hay = self.loaded.hay.as_deref().unwrap_or(&[]);
+        // Reuse the Vec's capacity: this runs on every keystroke.
+        self.view.clear();
+        self.view.extend(self.loaded.rows.iter().enumerate().filter(|(i, r)| type_matches(r, mode) && (needle.is_empty() || hay[*i].contains(&needle))).map(|(i, _)| i));
         match self.sort_mode {
             SortMode::Chrono => {}
             SortMode::Name => self.view.sort_by(|&a, &b| self.loaded.rows[a].name.cmp(&self.loaded.rows[b].name).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))),
@@ -887,10 +954,19 @@ impl App {
 /// Case-insensitive match returning byte range in `hay`. Lowercasing can change
 /// byte length, so map every lowercase byte back to its source char offset
 /// (indexing the lowercased string directly could land mid-char and panic).
-fn highlight_range(hay: &str, needle_lower: &str) -> Option<(usize, usize)> {
+fn highlight_range(hay: &str, needle_lower: &str, lower: &mut String, starts: &mut Vec<usize>) -> Option<(usize, usize)> {
     if needle_lower.is_empty() { return None; }
-    let mut lower = String::new();
-    let mut starts: Vec<usize> = Vec::new(); // one hay byte offset per lowercase byte
+    // Common case: pure ASCII. Search in place (case-insensitive), no
+    // lowercase copy and no offset map at all.
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() { return None; }
+        let idx = (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))?;
+        return Some((idx, idx + n.len()));
+    }
+    lower.clear();
+    starts.clear(); // one hay byte offset per lowercase byte
     for (i, c) in hay.char_indices() {
         for lc in c.to_lowercase() {
             for _ in 0..lc.len_utf8() { starts.push(i); }
@@ -954,23 +1030,49 @@ const HELP_LINES: &[&str] = &[
     "",
     "--since/--until/--metric/--kind CLI filters apply at load; lists cap at 50000 rows.",
 ];
-fn family_color(r: &TimelineRow, theme: &Theme) -> String {
-    if !r.is_metric {
-        return rgb_fg(theme.accent2);
+/// Family SGR escapes, built once per frame instead of once per visible row.
+struct FamilyColors {
+    event: String,
+    cpu: String,
+    mem: String,
+    disk: String,
+    proc: String,
+    net: String,
+    other: String,
+}
+impl FamilyColors {
+    fn new(theme: &Theme) -> Self {
+        Self {
+            event: rgb_fg(theme.accent2),
+            cpu: rgb_fg(theme.cpu),
+            mem: rgb_fg(theme.mem),
+            disk: rgb_fg(theme.disk),
+            proc: rgb_fg(theme.proc),
+            net: rgb_fg(theme.net),
+            other: "\x1b[90m".to_string(),
+        }
     }
-    if r.name.starts_with("cpu.") {
-        rgb_fg(theme.cpu)
-    } else if r.name.starts_with("mem.") {
-        rgb_fg(theme.mem)
-    } else if r.name.starts_with("disk.") {
-        rgb_fg(theme.disk)
-    } else if r.name.starts_with("process.") {
-        rgb_fg(theme.proc)
-    } else if r.name.starts_with("net.") {
-        rgb_fg(theme.net)
-    } else {
-        "\x1b[90m".to_string()
+    fn get(&self, r: &TimelineRow) -> &str {
+        if !r.is_metric { return &self.event; }
+        if r.name.starts_with("cpu.") {
+            &self.cpu
+        } else if r.name.starts_with("mem.") {
+            &self.mem
+        } else if r.name.starts_with("disk.") {
+            &self.disk
+        } else if r.name.starts_with("process.") {
+            &self.proc
+        } else if r.name.starts_with("net.") {
+            &self.net
+        } else {
+            &self.other
+        }
     }
+}
+#[derive(Default)]
+struct HighlightScratch {
+    lower: String,
+    starts: Vec<usize>,
 }
 fn family_icon(r: &TimelineRow) -> &'static str {
     if !r.is_metric {
@@ -990,18 +1092,27 @@ fn family_icon(r: &TimelineRow) -> &'static str {
         "○"
     }
 }
-fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool, theme: &Theme) -> String {
-    let base = if selected { format!("\x1b[1m{}{}", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { family_color(row, theme) };
-    if needle_lower.is_empty() {
-        return format!("{base}{plain}\x1b[0m");
+fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool, theme: &Theme, fams: &FamilyColors, scratch: &mut HighlightScratch) -> String {
+    let base = if selected { format!("\x1b[1m{}{}", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { fams.get(row).to_string() };
+    let mut out = String::with_capacity(base.len() + plain.len() + 16);
+    out.push_str(&base);
+    if !needle_lower.is_empty() {
+        if let Some((idx, end)) = highlight_range(plain, needle_lower, &mut scratch.lower, &mut scratch.starts) {
+            let (before, rest) = plain.split_at(idx);
+            let (matched, after) = rest.split_at(end - idx);
+            out.push_str(before);
+            out.push_str("\x1b[1;33;7m");
+            out.push_str(matched);
+            out.push_str("\x1b[0m");
+            out.push_str(&base);
+            out.push_str(after);
+            out.push_str("\x1b[0m");
+            return out;
+        }
     }
-    if let Some((idx, end)) = highlight_range(plain, needle_lower) {
-        let (before, rest) = plain.split_at(idx);
-        let (matched, after) = rest.split_at(end - idx);
-        format!("{base}{before}\x1b[1;33;7m{matched}\x1b[0m{base}{after}\x1b[0m")
-    } else {
-        format!("{base}{plain}\x1b[0m")
-    }
+    out.push_str(plain);
+    out.push_str("\x1b[0m");
+    out
 }
 fn gauge(pct: f64, w: usize) -> String {
     let filled = ((pct / 100.0) * w as f64).round().clamp(0.0, w as f64) as usize;
@@ -1018,9 +1129,18 @@ fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool,
     top.push_str(tr);
     let mut lines = vec![format!("{border}{top}\x1b[0m")];
     if h >= 2 {
+        let blank = " ".repeat(inner); // one cached pad line, not one per row
         for i in 0..h - 2 {
-            let c = content.get(i).cloned().unwrap_or_else(|| " ".repeat(inner));
-            lines.push(format!("{border}{vert}\x1b[0m{c}{border}{vert}\x1b[0m"));
+            let c = content.get(i).map(|s| s.as_str()).unwrap_or(blank.as_str());
+            let mut line = String::with_capacity(c.len() + border.len() * 2 + vert.len() * 2 + 8);
+            line.push_str(&border);
+            line.push_str(vert);
+            line.push_str("\x1b[0m");
+            line.push_str(c);
+            line.push_str(&border);
+            line.push_str(vert);
+            line.push_str("\x1b[0m");
+            lines.push(line);
         }
         lines.push(format!("{border}{bl}{}{br}\x1b[0m", horiz.repeat(inner)));
     }
@@ -1071,18 +1191,32 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let thumb_len = if need_bar { (h * h / app.view.len()).max(1) } else { 0 };
     let thumb_start = if need_bar { app.scroll * h / app.view.len() } else { 0 };
     let needle = app.filter_text.to_ascii_lowercase();
+    let fams = FamilyColors::new(&theme);
+    let mut scratch = HighlightScratch::default();
+    let mut plain = String::new();
     let mut out = Vec::new();
     for (row_i, vi) in (app.scroll..(app.scroll + h).min(app.view.len())).enumerate() {
-        let r = &app.loaded.rows[app.view[vi]];
-        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&app.view[vi]) { "◆" } else { " " };
-        let plain = format!("{}+{:>7}.{:<03} {} {}", marker,
-            r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, family_icon(r), row_text(r));
+        let ri = app.view[vi];
+        // Row text is formatted once per row and kept until the next reload.
+        if app.loaded.row_text.get(ri).is_some_and(|t| t.is_none()) {
+            let t = row_text(&app.loaded.rows[ri]);
+            app.loaded.row_text[ri] = Some(t);
+        }
+        let r = &app.loaded.rows[ri];
+        let rtext = app.loaded.row_text.get(ri).and_then(|t| t.as_deref()).unwrap_or("");
+        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&ri) { "◆" } else { " " };
+        plain.clear();
+        {
+            use std::fmt::Write as _;
+            let _ = write!(plain, "{}+{:>7}.{:<03} {} {}", marker,
+                r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, family_icon(r), rtext);
+        }
         let mut line = trunc(&plain, text_w);
         if need_bar {
             let pos = app.scroll + row_i;
             line.push(if pos >= thumb_start && pos < thumb_start + thumb_len { '█' } else { '░' });
         }
-        out.push(colorize_row(&line, r, &needle, vi == app.selected, &theme));
+        out.push(colorize_row(&line, r, &needle, vi == app.selected, &theme, &fams, &mut scratch));
     }
     out
 }
@@ -1116,47 +1250,52 @@ fn marker_latlon(row: &TimelineRow, duration_s: f64, idx: usize) -> (f64, f64) {
     let scatter = ((idx * 37) % 21) as f64 - 10.0;
     (base + scatter, lon)
 }
-fn continent(lat: f64, lon: f64) -> f64 {
+fn continent_at(y0: f64, c: f64, lon: f64) -> f64 {
     // Procedural landmass field (sum of travelling sines); >0.12 reads as land.
-    (3.0 * lon + 1.7 * (2.0 * lat).sin()).sin() * 0.6
-        + (4.0 * lat - 1.3 * lon).sin() * 0.35
-        + (7.0 * lon + 9.0 * lat).sin() * 0.2
-        + (11.0 * lat - 5.0 * lon).sin() * 0.12
+    // Two octaves: the two short-wavelength octaves cost 2 sin() more per
+    // sample and only add fine coastline noise, which supersampling blurs.
+    // Lat terms are derived from y0 = sin(lat), c = cos(lat) instead of asin().
+    let s2 = 2.0 * y0 * c;
+    let s4 = 4.0 * y0 * c * (c * c - y0 * y0);
+    let c4 = 8.0 * c * c * c * c - 8.0 * c * c + 1.0;
+    let (s13, c13) = (1.3 * lon).sin_cos();
+    (3.0 * lon + 1.7 * s2).sin() * 0.6 + (s4 * c13 - c4 * s13) * 0.35
 }
+#[cfg(test)]
+fn continent(lat: f64, lon: f64) -> f64 { continent_at(lat.sin(), lat.cos(), lon) }
 #[derive(Default)]
 struct SeverityMaps {
     cpu_busy: std::collections::BTreeMap<i64, f64>, // elapsed -> busy fraction 0..1
     mem_avail_pct: std::collections::BTreeMap<i64, f64>,
-    rates: HashMap<(String, String, i64), f64>, // (labels, metric, end elapsed) -> units/s
+    // Label/metric strings are interned once; per-row rate keys are ids, so
+    // neither building nor looking up severity clones a String.
+    label_ids: HashMap<String, u32>,
+    metric_ids: HashMap<String, u32>,
+    rates: HashMap<(u32, u32, i64), f64>, // (label id, metric id, end elapsed) -> units/s
     mem_total: f64,
 }
-fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps {
-    let mut m = SeverityMaps::default();
-    let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
-    let mut last_rate: HashMap<(String, String), (i64, f64)> = Default::default();
+fn intern(map: &mut HashMap<String, u32>, s: &str) -> u32 {
+    if let Some(&id) = map.get(s) { return id; }
+    let id = map.len() as u32;
+    map.insert(s.to_string(), id);
+    id
+}
+fn severity_maps_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> SeverityMaps {
+    let mut m = SeverityMaps { cpu_busy: cpu.busy.clone(), ..SeverityMaps::default() };
+    let mut last_rate: HashMap<(u32, u32), (i64, f64)> = Default::default();
     for r in rows {
         if !r.is_metric { continue; }
         if r.name == "mem.total_bytes" { if let Some(v) = r.value { m.mem_total = v; } }
-        if r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
-            if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
-        }
         if matches!(r.name.as_str(), "disk.write_bytes" | "disk.read_bytes" | "net.rx_bytes" | "net.tx_bytes" | "process.cpu_ticks") {
             if let Some(v) = r.value {
-                let key = (r.labels.clone(), r.name.clone());
-                if let Some((pel, pv)) = last_rate.get(&key) {
+                let key = (intern(&mut m.label_ids, &r.labels), intern(&mut m.metric_ids, &r.name));
+                if let Some(&(pel, pv)) = last_rate.get(&key) {
                     let dt = (r.elapsed - pel) as f64 / 1e9;
                     let dv = v - pv;
-                    if dt > 0.0 && dv >= 0.0 { m.rates.insert((r.labels.clone(), r.name.clone(), r.elapsed), dv / dt); }
+                    if dt > 0.0 && dv >= 0.0 { m.rates.insert((key.0, key.1, r.elapsed), dv / dt); }
                 }
                 last_rate.insert(key, (r.elapsed, v));
             }
-        }
-    }
-    if let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) {
-        let pts: Vec<_> = by_t.iter().collect();
-        for w in pts.windows(2) {
-            let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
-            if dt > 0.0 { m.cpu_busy.insert(*w[1].0, ((dt - di) / dt).clamp(0.0, 1.0)); }
         }
     }
     if m.mem_total > 0.0 {
@@ -1168,6 +1307,8 @@ fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps {
     }
     m
 }
+#[cfg(test)]
+fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps { severity_maps_with_cpu(rows, &cpu_series(rows)) }
 fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     if !row.is_metric {
         return match row.name.as_str() {
@@ -1184,7 +1325,11 @@ fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     // must not render as a critical marker).
     let Some(v) = row.value else { return 0.05; };
     let busy = maps.cpu_busy.range(..=row.elapsed).next_back().map(|(_, v)| *v).unwrap_or(0.0);
-    let rate = maps.rates.get(&(row.labels.clone(), row.name.clone(), row.elapsed)).copied().unwrap_or(0.0);
+    let rate = maps.metric_ids.get(row.name.as_str())
+        .zip(maps.label_ids.get(row.labels.as_str()))
+        .and_then(|(&mid, &lid)| maps.rates.get(&(lid, mid, row.elapsed)))
+        .copied()
+        .unwrap_or(0.0);
     let sev = if row.name.starts_with("cpu.") {
         busy
     } else if row.name == "process.cpu_ticks" {
@@ -1232,41 +1377,56 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let cy = (sub_h as f64) / 2.0;
     // Loop-invariant: was recomputed for every supersample of every subcell.
     let (pc, ps) = (pitch.cos(), pitch.sin());
-    // Subcell grid of RGB colors; None = empty space.
-    let mut grid: Vec<Vec<Option<(u8, u8, u8)>>> = vec![vec![None; canvas_w]; sub_h];
+    // Subcell grid of RGB colors; None = empty space. Flat and reused across
+    // frames: clear+resize keeps its capacity instead of allocating rows.
+    let mut grid = std::mem::take(&mut app.globe_grid);
+    grid.clear();
+    grid.resize(canvas_w * sub_h, None);
     let light = (-0.45f64, 0.65f64, 0.62f64);
     let llen = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
     let light = (light.0 / llen, light.1 / llen, light.2 / llen);
     let dark = (5u8, 5u8, 15u8);
     // 2x2 supersampling per subcell: edge/coastline coverage blends, so the
     // silhouette and shores move smoothly instead of popping cell by cell.
-    let surface_color = |ln: f64, lo: f64, nx: f64, ny: f64, z: f64| -> (u8, u8, u8) {
+    // Well inside the disc one centre sample is enough (weighted as 4).
+    let surface_color = |y0: f64, lo: f64, nx: f64, ny: f64, z: f64| -> (u8, u8, u8) {
         let lambert = (nx * light.0 + ny * light.1 + z * light.2).clamp(-1.0, 1.0);
         let shade = (0.18 + 0.82 * ((lambert + 0.4) / 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let land_mix = ((continent(ln, lo) - 0.02) / 0.2).clamp(0.0, 1.0);
+        let c = (1.0 - y0 * y0).max(0.0).sqrt();
+        let land_mix = ((continent_at(y0, c, lo) - 0.02) / 0.2).clamp(0.0, 1.0);
         let land_mix = land_mix * land_mix * (3.0 - 2.0 * land_mix); // smoothstep
         let base = lerp(theme.accent2, theme.accent, land_mix);
         lerp(dark, base, 0.25 + 0.75 * shade)
     };
-    for (sy2, grow) in grid.iter_mut().enumerate() {
-        for (sx, cell) in grow.iter_mut().enumerate() {
-            let mut acc: Option<(i32, i32, i32, u32)> = None; // r,g,b,count inside disc
-            for dy in [-0.25f64, 0.25] {
-                for dx in [-0.25f64, 0.25] {
-                    let nx = (sx as f64 + dx - cx) / radius;
-                    let ny = (cy - (sy2 as f64 + dy)) / radius;
-                    let r2 = nx * nx + ny * ny;
-                    if r2 > 1.0 { continue; }
-                    let z = (1.0 - r2).sqrt();
-                    let y0 = ny * pc + z * ps;
-                    let z0 = -ny * ps + z * pc;
-                    let lat = y0.clamp(-1.0, 1.0).asin();
-                    let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
-                    let c = surface_color(lat, lon, nx, ny, z);
-                    let a = acc.get_or_insert((0, 0, 0, 0));
-                    a.0 += c.0 as i32; a.1 += c.1 as i32; a.2 += c.2 as i32; a.3 += 1;
-                }
+    for sy2 in 0..sub_h {
+        for sx in 0..canvas_w {
+            let cnx = (sx as f64 - cx) / radius;
+            let cny = (cy - sy2 as f64) / radius;
+            let cr2 = cnx * cnx + cny * cny;
+            // All corners are inside when the centre is comfortably inside.
+            let samples: &[(f64, f64, u32)] = if cr2 < 0.9 {
+                &[(0.0, 0.0, 4)]
+            } else {
+                &[(-0.25, -0.25, 1), (-0.25, 0.25, 1), (0.25, -0.25, 1), (0.25, 0.25, 1)]
+            };
+            let mut acc: Option<(i32, i32, i32, u32)> = None; // r,g,b,weight inside disc
+            for &(dx, dy, weight) in samples {
+                let nx = (sx as f64 + dx - cx) / radius;
+                let ny = (cy - (sy2 as f64 + dy)) / radius;
+                let r2 = nx * nx + ny * ny;
+                if r2 > 1.0 { continue; }
+                let z = (1.0 - r2).sqrt();
+                let y0 = ny * pc + z * ps;
+                let z0 = -ny * ps + z * pc;
+                let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
+                let c = surface_color(y0, lon, nx, ny, z);
+                let a = acc.get_or_insert((0, 0, 0, 0));
+                a.0 += c.0 as i32 * weight as i32;
+                a.1 += c.1 as i32 * weight as i32;
+                a.2 += c.2 as i32 * weight as i32;
+                a.3 += weight;
             }
+            let cell = &mut grid[sy2 * canvas_w + sx];
             if let Some((r, g, b, n)) = acc {
                 let q = |v: i32| (((v / n as i32) + 4) / 8 * 8).min(255) as u8;
                 let avg = (q(r), q(g), q(b));
@@ -1275,9 +1435,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
                 *cell = Some(if cov >= 0.99 { avg } else { lerp(dark, avg, 0.3 + 0.7 * cov) });
             } else {
                 // Outside disc: atmosphere rim (by centre sample) + sparse stars.
-                let nx = (sx as f64 - cx) / radius;
-                let ny = (cy - sy2 as f64) / radius;
-                let r2 = nx * nx + ny * ny;
+                let r2 = cr2;
                 if r2 <= 1.12 {
                     let f = ((r2 - 1.0) / 0.12).clamp(0.0, 1.0);
                     *cell = Some(lerp(theme.accent, dark, 0.35 + f * 0.55));
@@ -1291,8 +1449,8 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     app.globe_markers.clear();
     let dur = app.loaded.summary.duration_s;
     let stride = (app.loaded.rows.len() / 240).max(1);
-    for (idx, row) in app.loaded.rows.iter().enumerate() {
-        if idx % stride != 0 { continue; }
+    for idx in (0..app.loaded.rows.len()).step_by(stride) {
+        let row = &app.loaded.rows[idx];
         let sev = app.loaded.sev.get(idx).copied().unwrap_or(0.05);
         let (latd, lond) = marker_latlon(row, dur, idx);
         let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
@@ -1312,7 +1470,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
                 if d2 > (rad + 1) * (rad + 1) { continue; }
                 let (px, py) = (mcx + dx, mcy + dy);
                 if px >= 0 && py >= 0 && (px as usize) < canvas_w && (py as usize) < sub_h {
-                    let cell = &mut grid[py as usize][px as usize];
+                    let cell = &mut grid[py as usize * canvas_w + px as usize];
                     if d2 <= rad * rad + if rad == 1 { 1 } else { 0 } {
                         *cell = Some(mcolor);
                     } else if let Some(old) = *cell {
@@ -1328,21 +1486,20 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     // Encode subcell pairs into half-blocks: ▀ (fg=top,bg=bottom), ▄, █, or space.
     let mut lines: Vec<String> = Vec::new();
     for row_i in 0..canvas_h {
-        let top = &grid[row_i * 2];
-        let bot = &grid[row_i * 2 + 1];
+        let top = &grid[row_i * 2 * canvas_w..(row_i * 2 + 1) * canvas_w];
+        let bot = &grid[(row_i * 2 + 1) * canvas_w..(row_i * 2 + 2) * canvas_w];
         let mut line = String::new();
         for x in 0..canvas_w {
             match (top[x], bot[x]) {
                 (None, None) => line.push(' '),
-                (Some(c), None) => { line.push_str(&rgb_fg(c)); line.push('▀'); line.push_str("\x1b[0m"); }
-                (None, Some(c)) => { line.push_str(&rgb_fg(c)); line.push('▄'); line.push_str("\x1b[0m"); }
+                (Some(c), None) => { push_fg(&mut line, c); line.push('▀'); line.push_str("\x1b[0m"); }
+                (None, Some(c)) => { push_fg(&mut line, c); line.push('▄'); line.push_str("\x1b[0m"); }
                 (Some(ct), Some(cb)) => {
+                    push_fg(&mut line, ct);
                     if ct == cb {
-                        line.push_str(&rgb_fg(ct));
                         line.push('█');
                     } else {
-                        line.push_str(&rgb_fg(ct));
-                        line.push_str(&rgb_bg(cb));
+                        push_bg(&mut line, cb);
                         line.push('▀');
                     }
                     line.push_str("\x1b[0m");
@@ -1351,6 +1508,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
         }
         lines.push(line);
     }
+    app.globe_grid = grid;
     let yaw_deg = ((app.globe_yaw.to_degrees() % 360.0) + 360.0) % 360.0;
     lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers · size ∝ severity", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
     lines.push(trunc(&format!("selected: {}", if app.status.is_empty() { "(click a marker)".to_string() } else { app.status.clone() }), w));
@@ -1437,11 +1595,15 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
             app.sort_mode, if app.follow { "on" } else { "off" }, theme.name, app.focus, if app.auto_refresh { "on" } else { "off" }),
     };
     let status = if app.status.is_empty() { mode_s } else { format!("{}   ({})", mode_s, app.status) };
-    lines.push(format!("\x1b[7m{}\x1b[0m", trunc(&status, width)));
-    while lines.len() < height.max(1) {
-        lines.insert(lines.len() - 1, String::new());
+    let status_line = format!("\x1b[7m{}\x1b[0m", trunc(&status, width));
+    let target = height.max(1);
+    // Pad in one extend instead of inserting before the status line per row
+    // (that shifted the tail O(h^2)).
+    if lines.len() + 1 < target {
+        lines.extend(std::iter::repeat_n(String::new(), target - lines.len() - 1));
     }
-    lines.truncate(height.max(1));
+    lines.push(status_line);
+    lines.truncate(target);
     lines
 }
 /// Emit only changed lines (cursor-addressed), full redraw on size change.
@@ -1458,9 +1620,12 @@ fn diff_frame(prev: &mut Vec<String>, lines: Vec<String>) -> String {
         }
         out.push_str("\x1b[J");
     } else {
+        use std::fmt::Write as _;
         for (i, l) in lines.iter().enumerate() {
             if prev[i] != *l {
-                out.push_str(&format!("\x1b[{};1H{l}\x1b[K", i + 1));
+                let _ = write!(out, "\x1b[{};1H", i + 1);
+                out.push_str(l);
+                out.push_str("\x1b[K");
             }
         }
     }
@@ -1477,8 +1642,9 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
     let mut stdin = std::io::stdin();
     let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
+    let mut last_clock = Instant::now();
     let mut prev_lines: Vec<String> = Vec::new();
-    let mut dirty = true; // input-seen: render next loop pass, don't wait out the frame interval
+    let mut dirty = true; // input-seen (or clock tick): render next loop pass
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
         let (w, h) = term_size();
@@ -1495,9 +1661,19 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             }
             continue;
         }
-        let frame_interval = if app.globe_open && app.globe_auto { Duration::from_millis(33) } else { Duration::from_millis(200) };
-        if dirty || last_render.elapsed() >= frame_interval {
-            if app.globe_open && app.globe_auto {
+        let animating = app.globe_open && app.globe_auto;
+        // One frame interval rate-limits both animation and bursts of input
+        // (every mouse-motion event used to force a full rebuild).
+        let frame_interval = if animating { Duration::from_millis(33) } else { Duration::from_millis(16) };
+        // The 1s clock tick is a real reason to repaint (live pulse, header
+        // phase) instead of rewinding last_render to force a frame.
+        if last_clock.elapsed() >= Duration::from_secs(1) {
+            last_clock = Instant::now();
+            dirty = true;
+        }
+        let due = dirty || animating;
+        if due && last_render.elapsed() >= frame_interval {
+            if animating {
                 app.globe_yaw += last_render.elapsed().as_secs_f64() * 0.25; // ~14 deg/s, time-based
             }
             let lines = build_lines(&mut app, w, h);
@@ -1511,10 +1687,11 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             dirty = false;
         }
         let mut quit = false;
-        let poll_ms = if app.globe_open && app.globe_auto {
+        let poll_ms = if due {
             // Sleep only until the next frame is due: keeps the animation
             // cadence honest instead of quantizing to poll timeouts.
-            frame_interval.checked_sub(last_render.elapsed()).map(|d| d.as_millis() as i32).unwrap_or(0).clamp(1, 33)
+            frame_interval.checked_sub(last_render.elapsed()).map(|d| d.as_millis() as i32).unwrap_or(0)
+                .clamp(1, frame_interval.as_millis() as i32)
         } else { 100 };
         if poll_readable(poll_ms) {
             let mut buf = [0u8; 4096];
@@ -1534,16 +1711,9 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             if app.handle_key(k) { quit = true; break; }
         }
         if quit || STOP.load(Ordering::SeqCst) { break; }
-        if app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2) {
+        if (app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2)) || app.status == "refresh requested" {
             app.reload(&conn, session_want, filter);
-            last_render = Instant::now() - Duration::from_secs(2); // force render
-        } else if app.status == "refresh requested" {
-            app.reload(&conn, session_want, filter);
-            last_render = Instant::now() - Duration::from_secs(2);
-        }
-        if last_render.elapsed() >= Duration::from_secs(1) {
-            // clock tick: force one render per second
-            last_render = Instant::now() - Duration::from_secs(2);
+            dirty = true;
         }
     }
     Ok(())
@@ -1585,6 +1755,33 @@ mod tests {
         assert_eq!(p.flush_expired(Instant::now() + Duration::from_millis(60)), vec![Key::Esc]);
     }
     #[test]
+    fn parser_large_paste_stays_linear_and_bounded() {
+        let mut p = InputParser::new();
+        let mut keys = Vec::new();
+        let paste = b"hello world ".repeat(200);
+        for chunk in paste.chunks(7) {
+            keys.extend(p.feed(chunk));
+            assert!(p.buf.len() <= 64, "buffer must stay bounded during a paste: {}", p.buf.len());
+        }
+        assert_eq!(keys.len(), paste.len());
+        assert!(keys.iter().all(|k| matches!(k, Key::Char(_))));
+        assert!(p.buf.is_empty());
+    }
+    #[test]
+    fn parser_split_utf8_and_invalid_bytes() {
+        let mut p = InputParser::new();
+        assert!(p.feed(&[0xC3]).is_empty(), "incomplete multibyte char waits");
+        assert_eq!(p.feed(&[0xA9]), vec![Key::Char('é')]);
+        // Invalid byte in the middle: one Other, then the rest still parses.
+        assert_eq!(p.feed(&[0xFF, b'j']), vec![Key::Other, Key::Char('j')]);
+        // Truncated prefix at the end of a paste must not be lost or rescanned.
+        let mut p = InputParser::new();
+        let mut out = p.feed("aé".as_bytes());
+        out.extend(p.feed(&[0xC3]));
+        assert_eq!(out, vec![Key::Char('a'), Key::Char('é')]);
+        assert_eq!(p.pending(), &[0xC3]);
+    }
+    #[test]
     fn parser_handles_mouse_and_modifiers() {
         assert_eq!(parse_keys(b"\x1b[<65;10;5M"), vec![Key::Mouse { code: 65, x: 10, y: 5, release: false }]);
         assert_eq!(parse_keys(b"\x1b[<0;3;2m"), vec![Key::Mouse { code: 0, x: 3, y: 2, release: true }]);
@@ -1598,8 +1795,8 @@ mod tests {
             mrow(1, "mem.available_bytes", 99.0),
             mrow(2, "cpu.user_ticks", 5.0),
         ];
-        let hay = rows.iter().map(|r| search_text(r).to_lowercase()).collect();
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay, sev: Vec::new(), truncated: false };
+        let row_text = vec![None; rows.len()];
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay: None, sev: Vec::new(), row_text, truncated: false };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
@@ -1755,11 +1952,19 @@ mod tests {
     }
     #[test]
     fn highlight_range_maps_unicode_safely() {
-        assert_eq!(highlight_range("Héllo", "é"), Some((1, 3)));
-        assert_eq!(highlight_range("abc", "zz"), None);
-        assert_eq!(highlight_range("abc", ""), None);
+        fn hl(hay: &str, needle: &str) -> Option<(usize, usize)> {
+            let mut lower = String::new();
+            let mut starts = Vec::new();
+            highlight_range(hay, needle, &mut lower, &mut starts)
+        }
+        assert_eq!(hl("Héllo", "é"), Some((1, 3)));
+        assert_eq!(hl("abc", "zz"), None);
+        assert_eq!(hl("abc", ""), None);
+        // ASCII fast path is case-insensitive and returns byte offsets.
+        assert_eq!(hl("Hello", "hello"), Some((0, 5)));
+        assert_eq!(hl("xABCy", "abc"), Some((1, 4)));
         // Multi-char lowercase expansion: must not panic or split mid-char.
-        let r = highlight_range("İstanbul", "i̇stanbul");
+        let r = hl("İstanbul", "i̇stanbul");
         assert!(r.is_some());
         let (a, b) = r.unwrap();
         assert!("İstanbul".is_char_boundary(a) && "İstanbul".is_char_boundary(b));
