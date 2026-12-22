@@ -6,6 +6,7 @@
 mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
@@ -79,29 +80,34 @@ fn next_deadline(prev: Instant, interval: Duration, now: Instant) -> Instant {
 // ---------- observations ----------
 #[derive(Debug, Clone, PartialEq)]
 enum Obs {
-    Metric { metric: String, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
+    // Cow: every collector names its metric with a literal, so the common
+    // case must not allocate a String per sample.
+    Metric { metric: Cow<'static, str>, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
     Event { kind: String, source: &'static str, payload: String },
 }
-fn m(metric: &str, value: f64, unit: &'static str) -> Obs {
-    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels: String::new() }
+fn m(metric: &'static str, value: f64, unit: &'static str) -> Obs {
+    Obs::Metric { metric: Cow::Borrowed(metric), value: Some(value), unit, quality: "ok", labels: String::new() }
 }
-fn ml(metric: &str, value: f64, unit: &'static str, labels: String) -> Obs {
-    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels }
+fn ml(metric: &'static str, value: f64, unit: &'static str, labels: String) -> Obs {
+    Obs::Metric { metric: Cow::Borrowed(metric), value: Some(value), unit, quality: "ok", labels }
 }
-fn unavailable(metric: &str) -> Obs {
-    Obs::Metric { metric: metric.into(), value: None, unit: "", quality: "unavailable", labels: String::new() }
+fn unavailable(metric: &'static str) -> Obs {
+    Obs::Metric { metric: Cow::Borrowed(metric), value: None, unit: "", quality: "unavailable", labels: String::new() }
 }
 fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
     Obs::Event { kind: kind.into(), source, payload: payload.chars().take(512).collect() }
 }
 
 // ---------- parsers (pure, tested) ----------
+const CPU_METRICS: [&str; 10] = [
+    "cpu.user_ticks", "cpu.nice_ticks", "cpu.system_ticks", "cpu.idle_ticks", "cpu.iowait_ticks",
+    "cpu.irq_ticks", "cpu.softirq_ticks", "cpu.steal_ticks", "cpu.guest_ticks", "cpu.guest_nice_ticks",
+];
 fn parse_cpu(s: &str) -> Vec<Obs> {
-    let names = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal", "guest", "guest_nice"];
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("cpu ") {
-            return rest.split_whitespace().zip(names).filter_map(|(v, n)| {
-                v.parse::<f64>().ok().map(|x| m(&format!("cpu.{n}_ticks"), x, "ticks"))
+            return rest.split_whitespace().zip(CPU_METRICS).filter_map(|(v, name)| {
+                v.parse::<f64>().ok().map(|x| m(name, x, "ticks"))
             }).collect();
         }
     }
@@ -519,7 +525,7 @@ fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counte
         for (elapsed, r) in rows {
             match r {
                 Obs::Metric { metric, value, unit, quality, labels } => {
-                    sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
+                    sm.execute(params![session, elapsed, wall, metric.as_ref(), value, unit, quality, labels])?;
                     n += 1;
                 }
                 Obs::Event { kind, source, payload } => {
