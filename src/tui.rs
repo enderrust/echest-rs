@@ -1642,8 +1642,9 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
     let mut stdin = std::io::stdin();
     let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
+    let mut last_clock = Instant::now();
     let mut prev_lines: Vec<String> = Vec::new();
-    let mut dirty = true; // input-seen: render next loop pass, don't wait out the frame interval
+    let mut dirty = true; // input-seen (or clock tick): render next loop pass
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
         let (w, h) = term_size();
@@ -1660,9 +1661,19 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             }
             continue;
         }
-        let frame_interval = if app.globe_open && app.globe_auto { Duration::from_millis(33) } else { Duration::from_millis(200) };
-        if dirty || last_render.elapsed() >= frame_interval {
-            if app.globe_open && app.globe_auto {
+        let animating = app.globe_open && app.globe_auto;
+        // One frame interval rate-limits both animation and bursts of input
+        // (every mouse-motion event used to force a full rebuild).
+        let frame_interval = if animating { Duration::from_millis(33) } else { Duration::from_millis(16) };
+        // The 1s clock tick is a real reason to repaint (live pulse, header
+        // phase) instead of rewinding last_render to force a frame.
+        if last_clock.elapsed() >= Duration::from_secs(1) {
+            last_clock = Instant::now();
+            dirty = true;
+        }
+        let due = dirty || animating;
+        if due && last_render.elapsed() >= frame_interval {
+            if animating {
                 app.globe_yaw += last_render.elapsed().as_secs_f64() * 0.25; // ~14 deg/s, time-based
             }
             let lines = build_lines(&mut app, w, h);
@@ -1676,10 +1687,11 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             dirty = false;
         }
         let mut quit = false;
-        let poll_ms = if app.globe_open && app.globe_auto {
+        let poll_ms = if due {
             // Sleep only until the next frame is due: keeps the animation
             // cadence honest instead of quantizing to poll timeouts.
-            frame_interval.checked_sub(last_render.elapsed()).map(|d| d.as_millis() as i32).unwrap_or(0).clamp(1, 33)
+            frame_interval.checked_sub(last_render.elapsed()).map(|d| d.as_millis() as i32).unwrap_or(0)
+                .clamp(1, frame_interval.as_millis() as i32)
         } else { 100 };
         if poll_readable(poll_ms) {
             let mut buf = [0u8; 4096];
@@ -1699,16 +1711,9 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             if app.handle_key(k) { quit = true; break; }
         }
         if quit || STOP.load(Ordering::SeqCst) { break; }
-        if app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2) {
+        if (app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2)) || app.status == "refresh requested" {
             app.reload(&conn, session_want, filter);
-            last_render = Instant::now() - Duration::from_secs(2); // force render
-        } else if app.status == "refresh requested" {
-            app.reload(&conn, session_want, filter);
-            last_render = Instant::now() - Duration::from_secs(2);
-        }
-        if last_render.elapsed() >= Duration::from_secs(1) {
-            // clock tick: force one render per second
-            last_render = Instant::now() - Duration::from_secs(2);
+            dirty = true;
         }
     }
     Ok(())
