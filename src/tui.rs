@@ -291,12 +291,12 @@ fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
 }
 /// Per-character truecolor gradient with a moving phase (animated header).
 fn gradient_text(plain: &str, width: usize, phase: usize, theme: &Theme) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(width * 20 + 4);
     let span = (width * 2).max(1);
     for (i, ch) in plain.chars().take(width).enumerate() {
         let p = ((i + phase) % span) as f64 / width.max(1) as f64;
         let f = if p <= 1.0 { p } else { 2.0 - p };
-        out.push_str(&rgb_fg(lerp(theme.accent, theme.accent2, f)));
+        push_fg(&mut out, lerp(theme.accent, theme.accent2, f));
         out.push(ch);
     }
     out.push_str("\x1b[0m");
@@ -532,10 +532,11 @@ struct Loaded {
     // only, so an unfiltered reload never pays for it.
     hay: Option<Vec<String>>,
     sev: Vec<f64>,    // severity per row, precomputed: severity_at per marker per frame was costly
+    row_text: Vec<Option<String>>, // formatted row text, filled lazily and dropped on reload
     truncated: bool,
 }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
-    let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), truncated: false };
+    let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), row_text: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
     if session == 0 { return Ok(empty()); }
     // A failed lookup must not render an unknown session as "live".
@@ -557,7 +558,8 @@ fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -
         (summarize_with_cpu(&summary_rows, &cpu), severity_maps_with_cpu(&summary_rows, &cpu)) // cached: rebuild per frame would cap animation fps
     };
     let sev = rows.iter().map(|r| severity_at(&sev_maps, r)).collect();
-    Ok(Loaded { session, session_open, summary, rows, hay: None, sev, truncated })
+    let row_text = vec![None; rows.len()];
+    Ok(Loaded { session, session_open, summary, rows, hay: None, sev, row_text, truncated })
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus { Timeline, Detail }
@@ -952,10 +954,19 @@ impl App {
 /// Case-insensitive match returning byte range in `hay`. Lowercasing can change
 /// byte length, so map every lowercase byte back to its source char offset
 /// (indexing the lowercased string directly could land mid-char and panic).
-fn highlight_range(hay: &str, needle_lower: &str) -> Option<(usize, usize)> {
+fn highlight_range(hay: &str, needle_lower: &str, lower: &mut String, starts: &mut Vec<usize>) -> Option<(usize, usize)> {
     if needle_lower.is_empty() { return None; }
-    let mut lower = String::new();
-    let mut starts: Vec<usize> = Vec::new(); // one hay byte offset per lowercase byte
+    // Common case: pure ASCII. Search in place (case-insensitive), no
+    // lowercase copy and no offset map at all.
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() { return None; }
+        let idx = (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))?;
+        return Some((idx, idx + n.len()));
+    }
+    lower.clear();
+    starts.clear(); // one hay byte offset per lowercase byte
     for (i, c) in hay.char_indices() {
         for lc in c.to_lowercase() {
             for _ in 0..lc.len_utf8() { starts.push(i); }
@@ -1019,23 +1030,49 @@ const HELP_LINES: &[&str] = &[
     "",
     "--since/--until/--metric/--kind CLI filters apply at load; lists cap at 50000 rows.",
 ];
-fn family_color(r: &TimelineRow, theme: &Theme) -> String {
-    if !r.is_metric {
-        return rgb_fg(theme.accent2);
+/// Family SGR escapes, built once per frame instead of once per visible row.
+struct FamilyColors {
+    event: String,
+    cpu: String,
+    mem: String,
+    disk: String,
+    proc: String,
+    net: String,
+    other: String,
+}
+impl FamilyColors {
+    fn new(theme: &Theme) -> Self {
+        Self {
+            event: rgb_fg(theme.accent2),
+            cpu: rgb_fg(theme.cpu),
+            mem: rgb_fg(theme.mem),
+            disk: rgb_fg(theme.disk),
+            proc: rgb_fg(theme.proc),
+            net: rgb_fg(theme.net),
+            other: "\x1b[90m".to_string(),
+        }
     }
-    if r.name.starts_with("cpu.") {
-        rgb_fg(theme.cpu)
-    } else if r.name.starts_with("mem.") {
-        rgb_fg(theme.mem)
-    } else if r.name.starts_with("disk.") {
-        rgb_fg(theme.disk)
-    } else if r.name.starts_with("process.") {
-        rgb_fg(theme.proc)
-    } else if r.name.starts_with("net.") {
-        rgb_fg(theme.net)
-    } else {
-        "\x1b[90m".to_string()
+    fn get(&self, r: &TimelineRow) -> &str {
+        if !r.is_metric { return &self.event; }
+        if r.name.starts_with("cpu.") {
+            &self.cpu
+        } else if r.name.starts_with("mem.") {
+            &self.mem
+        } else if r.name.starts_with("disk.") {
+            &self.disk
+        } else if r.name.starts_with("process.") {
+            &self.proc
+        } else if r.name.starts_with("net.") {
+            &self.net
+        } else {
+            &self.other
+        }
     }
+}
+#[derive(Default)]
+struct HighlightScratch {
+    lower: String,
+    starts: Vec<usize>,
 }
 fn family_icon(r: &TimelineRow) -> &'static str {
     if !r.is_metric {
@@ -1055,18 +1092,27 @@ fn family_icon(r: &TimelineRow) -> &'static str {
         "○"
     }
 }
-fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool, theme: &Theme) -> String {
-    let base = if selected { format!("\x1b[1m{}{}", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { family_color(row, theme) };
-    if needle_lower.is_empty() {
-        return format!("{base}{plain}\x1b[0m");
+fn colorize_row(plain: &str, row: &TimelineRow, needle_lower: &str, selected: bool, theme: &Theme, fams: &FamilyColors, scratch: &mut HighlightScratch) -> String {
+    let base = if selected { format!("\x1b[1m{}{}", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { fams.get(row).to_string() };
+    let mut out = String::with_capacity(base.len() + plain.len() + 16);
+    out.push_str(&base);
+    if !needle_lower.is_empty() {
+        if let Some((idx, end)) = highlight_range(plain, needle_lower, &mut scratch.lower, &mut scratch.starts) {
+            let (before, rest) = plain.split_at(idx);
+            let (matched, after) = rest.split_at(end - idx);
+            out.push_str(before);
+            out.push_str("\x1b[1;33;7m");
+            out.push_str(matched);
+            out.push_str("\x1b[0m");
+            out.push_str(&base);
+            out.push_str(after);
+            out.push_str("\x1b[0m");
+            return out;
+        }
     }
-    if let Some((idx, end)) = highlight_range(plain, needle_lower) {
-        let (before, rest) = plain.split_at(idx);
-        let (matched, after) = rest.split_at(end - idx);
-        format!("{base}{before}\x1b[1;33;7m{matched}\x1b[0m{base}{after}\x1b[0m")
-    } else {
-        format!("{base}{plain}\x1b[0m")
-    }
+    out.push_str(plain);
+    out.push_str("\x1b[0m");
+    out
 }
 fn gauge(pct: f64, w: usize) -> String {
     let filled = ((pct / 100.0) * w as f64).round().clamp(0.0, w as f64) as usize;
@@ -1083,9 +1129,18 @@ fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool,
     top.push_str(tr);
     let mut lines = vec![format!("{border}{top}\x1b[0m")];
     if h >= 2 {
+        let blank = " ".repeat(inner); // one cached pad line, not one per row
         for i in 0..h - 2 {
-            let c = content.get(i).cloned().unwrap_or_else(|| " ".repeat(inner));
-            lines.push(format!("{border}{vert}\x1b[0m{c}{border}{vert}\x1b[0m"));
+            let c = content.get(i).map(|s| s.as_str()).unwrap_or(blank.as_str());
+            let mut line = String::with_capacity(c.len() + border.len() * 2 + vert.len() * 2 + 8);
+            line.push_str(&border);
+            line.push_str(vert);
+            line.push_str("\x1b[0m");
+            line.push_str(c);
+            line.push_str(&border);
+            line.push_str(vert);
+            line.push_str("\x1b[0m");
+            lines.push(line);
         }
         lines.push(format!("{border}{bl}{}{br}\x1b[0m", horiz.repeat(inner)));
     }
@@ -1136,18 +1191,32 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let thumb_len = if need_bar { (h * h / app.view.len()).max(1) } else { 0 };
     let thumb_start = if need_bar { app.scroll * h / app.view.len() } else { 0 };
     let needle = app.filter_text.to_ascii_lowercase();
+    let fams = FamilyColors::new(&theme);
+    let mut scratch = HighlightScratch::default();
+    let mut plain = String::new();
     let mut out = Vec::new();
     for (row_i, vi) in (app.scroll..(app.scroll + h).min(app.view.len())).enumerate() {
-        let r = &app.loaded.rows[app.view[vi]];
-        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&app.view[vi]) { "◆" } else { " " };
-        let plain = format!("{}+{:>7}.{:<03} {} {}", marker,
-            r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, family_icon(r), row_text(r));
+        let ri = app.view[vi];
+        // Row text is formatted once per row and kept until the next reload.
+        if app.loaded.row_text.get(ri).is_some_and(|t| t.is_none()) {
+            let t = row_text(&app.loaded.rows[ri]);
+            app.loaded.row_text[ri] = Some(t);
+        }
+        let r = &app.loaded.rows[ri];
+        let rtext = app.loaded.row_text.get(ri).and_then(|t| t.as_deref()).unwrap_or("");
+        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&ri) { "◆" } else { " " };
+        plain.clear();
+        {
+            use std::fmt::Write as _;
+            let _ = write!(plain, "{}+{:>7}.{:<03} {} {}", marker,
+                r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, family_icon(r), rtext);
+        }
         let mut line = trunc(&plain, text_w);
         if need_bar {
             let pos = app.scroll + row_i;
             line.push(if pos >= thumb_start && pos < thumb_start + thumb_len { '█' } else { '░' });
         }
-        out.push(colorize_row(&line, r, &needle, vi == app.selected, &theme));
+        out.push(colorize_row(&line, r, &needle, vi == app.selected, &theme, &fams, &mut scratch));
     }
     out
 }
@@ -1526,11 +1595,15 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
             app.sort_mode, if app.follow { "on" } else { "off" }, theme.name, app.focus, if app.auto_refresh { "on" } else { "off" }),
     };
     let status = if app.status.is_empty() { mode_s } else { format!("{}   ({})", mode_s, app.status) };
-    lines.push(format!("\x1b[7m{}\x1b[0m", trunc(&status, width)));
-    while lines.len() < height.max(1) {
-        lines.insert(lines.len() - 1, String::new());
+    let status_line = format!("\x1b[7m{}\x1b[0m", trunc(&status, width));
+    let target = height.max(1);
+    // Pad in one extend instead of inserting before the status line per row
+    // (that shifted the tail O(h^2)).
+    if lines.len() + 1 < target {
+        lines.extend(std::iter::repeat_n(String::new(), target - lines.len() - 1));
     }
-    lines.truncate(height.max(1));
+    lines.push(status_line);
+    lines.truncate(target);
     lines
 }
 /// Emit only changed lines (cursor-addressed), full redraw on size change.
@@ -1547,9 +1620,12 @@ fn diff_frame(prev: &mut Vec<String>, lines: Vec<String>) -> String {
         }
         out.push_str("\x1b[J");
     } else {
+        use std::fmt::Write as _;
         for (i, l) in lines.iter().enumerate() {
             if prev[i] != *l {
-                out.push_str(&format!("\x1b[{};1H{l}\x1b[K", i + 1));
+                let _ = write!(out, "\x1b[{};1H", i + 1);
+                out.push_str(l);
+                out.push_str("\x1b[K");
             }
         }
     }
@@ -1714,7 +1790,8 @@ mod tests {
             mrow(1, "mem.available_bytes", 99.0),
             mrow(2, "cpu.user_ticks", 5.0),
         ];
-        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay: None, sev: Vec::new(), truncated: false };
+        let row_text = vec![None; rows.len()];
+        let loaded = Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay: None, sev: Vec::new(), row_text, truncated: false };
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
@@ -1870,11 +1947,19 @@ mod tests {
     }
     #[test]
     fn highlight_range_maps_unicode_safely() {
-        assert_eq!(highlight_range("Héllo", "é"), Some((1, 3)));
-        assert_eq!(highlight_range("abc", "zz"), None);
-        assert_eq!(highlight_range("abc", ""), None);
+        fn hl(hay: &str, needle: &str) -> Option<(usize, usize)> {
+            let mut lower = String::new();
+            let mut starts = Vec::new();
+            highlight_range(hay, needle, &mut lower, &mut starts)
+        }
+        assert_eq!(hl("Héllo", "é"), Some((1, 3)));
+        assert_eq!(hl("abc", "zz"), None);
+        assert_eq!(hl("abc", ""), None);
+        // ASCII fast path is case-insensitive and returns byte offsets.
+        assert_eq!(hl("Hello", "hello"), Some((0, 5)));
+        assert_eq!(hl("xABCy", "abc"), Some((1, 4)));
         // Multi-char lowercase expansion: must not panic or split mid-char.
-        let r = highlight_range("İstanbul", "i̇stanbul");
+        let r = hl("İstanbul", "i̇stanbul");
         assert!(r.is_some());
         let (a, b) = r.unwrap();
         assert!("İstanbul".is_char_boundary(a) && "İstanbul".is_char_boundary(b));
