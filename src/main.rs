@@ -664,6 +664,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let mut last_checkpoint = Instant::now();
     let mut pending: Vec<(i64, Obs)> = Vec::new();
     let mut last_flush = Instant::now();
+    let mut retention_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let deadline = seconds.map(|s| origin + Duration::from_secs(s));
     println!("recording session={session} db={} (Ctrl-C to stop; echest --help for commands)", db_path.display());
 
@@ -688,19 +689,6 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
                 eprintln!("session close error (continuing): {e}");
             }
-            // Retention failures (disk full, BUSY) must never stop recording.
-            if let Some(keep) = keep_sessions {
-                match prune_sessions(&mut conn, keep) {
-                    Ok(n) if n > 0 => println!("retention: pruned {n} old sessions (keep={keep})"),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("retention error (continuing): {e}"),
-                }
-            }
-            match prune_to_size(&mut conn, &db_path, max_db_bytes) {
-                Ok(n) if n > 0 => println!("retention: pruned {n} old sessions over size cap"),
-                Ok(_) => {}
-                Err(e) => eprintln!("retention error (continuing): {e}"),
-            }
             conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
             session = conn.last_insert_rowid();
             origin = Instant::now();
@@ -709,6 +697,10 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             dropped_baseline = d;
             last_checkpoint = Instant::now();
             last_flush = Instant::now();
+            // Retention (VACUUM!) must not stall collection. It runs on its own
+            // connection/thread; the new session is already inserted, and the
+            // active session is the newest, so +1 keeps it plus `keep` old ones.
+            retention_threads.push(spawn_retention(db_path.clone(), keep_sessions.map(|k| k + 1), max_db_bytes));
             println!("session rotated: recording session={session}");
             continue;
         }
@@ -768,6 +760,11 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let inserted = writes.inserted;
     let all_dropped = session_dropped + writes.dropped;
     let close = finish_session(&conn, session, all_dropped, inserted);
+    // Let rotation retention finish before the process exits; it may still be
+    // pruning in the background, and errors there are already non-fatal.
+    for h in retention_threads {
+        if h.join().is_err() { eprintln!("retention worker panicked (continuing)"); }
+    }
     println!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
     close?; // systemd/scripts must see a failed close, after the honest summary
     Ok(())
@@ -1243,6 +1240,23 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         }
     }
     Ok(pruned)
+}
+/// Rotation retention on a short-lived thread with its own connection: the
+/// recorder keeps draining events while VACUUM runs. Errors are non-fatal.
+fn spawn_retention(db_path: PathBuf, keep_sessions: Option<i64>, max_db_bytes: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut conn = open_db(&db_path)?;
+            if let Some(keep) = keep_sessions {
+                let n = prune_sessions(&mut conn, keep)?;
+                if n > 0 { println!("retention: pruned {n} old sessions (keep={})", keep.saturating_sub(1)); }
+            }
+            let n = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
+            if n > 0 { println!("retention: pruned {n} old sessions over size cap"); }
+            Ok(())
+        })();
+        if let Err(e) = res { eprintln!("retention error (continuing): {e}"); }
+    })
 }
 fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
