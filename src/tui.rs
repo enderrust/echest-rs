@@ -275,8 +275,16 @@ const THEMES: &[Theme] = &[
     Theme { name: "Sunset", accent: (255, 110, 64), accent2: (255, 45, 120), cpu: (255, 160, 0), mem: (255, 220, 120), disk: (255, 80, 80), proc: (255, 200, 80), net: (255, 140, 180) },
     Theme { name: "Mono", accent: (220, 220, 220), accent2: (140, 140, 140), cpu: (200, 200, 200), mem: (170, 170, 170), disk: (230, 230, 230), proc: (150, 150, 150), net: (190, 190, 190) },
 ];
-fn rgb_fg(c: (u8, u8, u8)) -> String { format!("\x1b[38;2;{};{};{}m", c.0, c.1, c.2) }
-fn rgb_bg(c: (u8, u8, u8)) -> String { format!("\x1b[48;2;{};{};{}m", c.0, c.1, c.2) }
+fn push_fg(out: &mut String, c: (u8, u8, u8)) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\x1b[38;2;{};{};{}m", c.0, c.1, c.2);
+}
+fn push_bg(out: &mut String, c: (u8, u8, u8)) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\x1b[48;2;{};{};{}m", c.0, c.1, c.2);
+}
+fn rgb_fg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_fg(&mut s, c); s }
+fn rgb_bg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_bg(&mut s, c); s }
 fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
     let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round().clamp(0.0, 255.0) as u8;
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
@@ -599,6 +607,7 @@ struct App {
     globe_zoom: f64,
     globe_auto: bool,
     globe_markers: Vec<(usize, usize, usize)>, // (x, y, row index): labels built on hover only
+    globe_grid: Vec<Option<(u8, u8, u8)>>,     // flat subcell canvas, resized once and reused
     last_mouse: Option<(u16, u16)>,
     palette_query: String,
     palette_index: usize,
@@ -607,7 +616,7 @@ struct App {
 }
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), last_mouse: None };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None };
         a.rebuild_view();
         a
     }
@@ -1172,13 +1181,19 @@ fn marker_latlon(row: &TimelineRow, duration_s: f64, idx: usize) -> (f64, f64) {
     let scatter = ((idx * 37) % 21) as f64 - 10.0;
     (base + scatter, lon)
 }
-fn continent(lat: f64, lon: f64) -> f64 {
+fn continent_at(y0: f64, c: f64, lon: f64) -> f64 {
     // Procedural landmass field (sum of travelling sines); >0.12 reads as land.
-    (3.0 * lon + 1.7 * (2.0 * lat).sin()).sin() * 0.6
-        + (4.0 * lat - 1.3 * lon).sin() * 0.35
-        + (7.0 * lon + 9.0 * lat).sin() * 0.2
-        + (11.0 * lat - 5.0 * lon).sin() * 0.12
+    // Two octaves: the two short-wavelength octaves cost 2 sin() more per
+    // sample and only add fine coastline noise, which supersampling blurs.
+    // Lat terms are derived from y0 = sin(lat), c = cos(lat) instead of asin().
+    let s2 = 2.0 * y0 * c;
+    let s4 = 4.0 * y0 * c * (c * c - y0 * y0);
+    let c4 = 8.0 * c * c * c * c - 8.0 * c * c + 1.0;
+    let (s13, c13) = (1.3 * lon).sin_cos();
+    (3.0 * lon + 1.7 * s2).sin() * 0.6 + (s4 * c13 - c4 * s13) * 0.35
 }
+#[cfg(test)]
+fn continent(lat: f64, lon: f64) -> f64 { continent_at(lat.sin(), lat.cos(), lon) }
 #[derive(Default)]
 struct SeverityMaps {
     cpu_busy: std::collections::BTreeMap<i64, f64>, // elapsed -> busy fraction 0..1
@@ -1293,41 +1308,56 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let cy = (sub_h as f64) / 2.0;
     // Loop-invariant: was recomputed for every supersample of every subcell.
     let (pc, ps) = (pitch.cos(), pitch.sin());
-    // Subcell grid of RGB colors; None = empty space.
-    let mut grid: Vec<Vec<Option<(u8, u8, u8)>>> = vec![vec![None; canvas_w]; sub_h];
+    // Subcell grid of RGB colors; None = empty space. Flat and reused across
+    // frames: clear+resize keeps its capacity instead of allocating rows.
+    let mut grid = std::mem::take(&mut app.globe_grid);
+    grid.clear();
+    grid.resize(canvas_w * sub_h, None);
     let light = (-0.45f64, 0.65f64, 0.62f64);
     let llen = (light.0 * light.0 + light.1 * light.1 + light.2 * light.2).sqrt();
     let light = (light.0 / llen, light.1 / llen, light.2 / llen);
     let dark = (5u8, 5u8, 15u8);
     // 2x2 supersampling per subcell: edge/coastline coverage blends, so the
     // silhouette and shores move smoothly instead of popping cell by cell.
-    let surface_color = |ln: f64, lo: f64, nx: f64, ny: f64, z: f64| -> (u8, u8, u8) {
+    // Well inside the disc one centre sample is enough (weighted as 4).
+    let surface_color = |y0: f64, lo: f64, nx: f64, ny: f64, z: f64| -> (u8, u8, u8) {
         let lambert = (nx * light.0 + ny * light.1 + z * light.2).clamp(-1.0, 1.0);
         let shade = (0.18 + 0.82 * ((lambert + 0.4) / 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let land_mix = ((continent(ln, lo) - 0.02) / 0.2).clamp(0.0, 1.0);
+        let c = (1.0 - y0 * y0).max(0.0).sqrt();
+        let land_mix = ((continent_at(y0, c, lo) - 0.02) / 0.2).clamp(0.0, 1.0);
         let land_mix = land_mix * land_mix * (3.0 - 2.0 * land_mix); // smoothstep
         let base = lerp(theme.accent2, theme.accent, land_mix);
         lerp(dark, base, 0.25 + 0.75 * shade)
     };
-    for (sy2, grow) in grid.iter_mut().enumerate() {
-        for (sx, cell) in grow.iter_mut().enumerate() {
-            let mut acc: Option<(i32, i32, i32, u32)> = None; // r,g,b,count inside disc
-            for dy in [-0.25f64, 0.25] {
-                for dx in [-0.25f64, 0.25] {
-                    let nx = (sx as f64 + dx - cx) / radius;
-                    let ny = (cy - (sy2 as f64 + dy)) / radius;
-                    let r2 = nx * nx + ny * ny;
-                    if r2 > 1.0 { continue; }
-                    let z = (1.0 - r2).sqrt();
-                    let y0 = ny * pc + z * ps;
-                    let z0 = -ny * ps + z * pc;
-                    let lat = y0.clamp(-1.0, 1.0).asin();
-                    let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
-                    let c = surface_color(lat, lon, nx, ny, z);
-                    let a = acc.get_or_insert((0, 0, 0, 0));
-                    a.0 += c.0 as i32; a.1 += c.1 as i32; a.2 += c.2 as i32; a.3 += 1;
-                }
+    for sy2 in 0..sub_h {
+        for sx in 0..canvas_w {
+            let cnx = (sx as f64 - cx) / radius;
+            let cny = (cy - sy2 as f64) / radius;
+            let cr2 = cnx * cnx + cny * cny;
+            // All corners are inside when the centre is comfortably inside.
+            let samples: &[(f64, f64, u32)] = if cr2 < 0.9 {
+                &[(0.0, 0.0, 4)]
+            } else {
+                &[(-0.25, -0.25, 1), (-0.25, 0.25, 1), (0.25, -0.25, 1), (0.25, 0.25, 1)]
+            };
+            let mut acc: Option<(i32, i32, i32, u32)> = None; // r,g,b,weight inside disc
+            for &(dx, dy, weight) in samples {
+                let nx = (sx as f64 + dx - cx) / radius;
+                let ny = (cy - (sy2 as f64 + dy)) / radius;
+                let r2 = nx * nx + ny * ny;
+                if r2 > 1.0 { continue; }
+                let z = (1.0 - r2).sqrt();
+                let y0 = ny * pc + z * ps;
+                let z0 = -ny * ps + z * pc;
+                let lon = (nx.atan2(z0) - app.globe_yaw).rem_euclid(std::f64::consts::TAU);
+                let c = surface_color(y0, lon, nx, ny, z);
+                let a = acc.get_or_insert((0, 0, 0, 0));
+                a.0 += c.0 as i32 * weight as i32;
+                a.1 += c.1 as i32 * weight as i32;
+                a.2 += c.2 as i32 * weight as i32;
+                a.3 += weight;
             }
+            let cell = &mut grid[sy2 * canvas_w + sx];
             if let Some((r, g, b, n)) = acc {
                 let q = |v: i32| (((v / n as i32) + 4) / 8 * 8).min(255) as u8;
                 let avg = (q(r), q(g), q(b));
@@ -1336,9 +1366,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
                 *cell = Some(if cov >= 0.99 { avg } else { lerp(dark, avg, 0.3 + 0.7 * cov) });
             } else {
                 // Outside disc: atmosphere rim (by centre sample) + sparse stars.
-                let nx = (sx as f64 - cx) / radius;
-                let ny = (cy - sy2 as f64) / radius;
-                let r2 = nx * nx + ny * ny;
+                let r2 = cr2;
                 if r2 <= 1.12 {
                     let f = ((r2 - 1.0) / 0.12).clamp(0.0, 1.0);
                     *cell = Some(lerp(theme.accent, dark, 0.35 + f * 0.55));
@@ -1352,8 +1380,8 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     app.globe_markers.clear();
     let dur = app.loaded.summary.duration_s;
     let stride = (app.loaded.rows.len() / 240).max(1);
-    for (idx, row) in app.loaded.rows.iter().enumerate() {
-        if idx % stride != 0 { continue; }
+    for idx in (0..app.loaded.rows.len()).step_by(stride) {
+        let row = &app.loaded.rows[idx];
         let sev = app.loaded.sev.get(idx).copied().unwrap_or(0.05);
         let (latd, lond) = marker_latlon(row, dur, idx);
         let (x, y, z) = project(latd.to_radians(), lond.to_radians(), app.globe_yaw, pitch);
@@ -1373,7 +1401,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
                 if d2 > (rad + 1) * (rad + 1) { continue; }
                 let (px, py) = (mcx + dx, mcy + dy);
                 if px >= 0 && py >= 0 && (px as usize) < canvas_w && (py as usize) < sub_h {
-                    let cell = &mut grid[py as usize][px as usize];
+                    let cell = &mut grid[py as usize * canvas_w + px as usize];
                     if d2 <= rad * rad + if rad == 1 { 1 } else { 0 } {
                         *cell = Some(mcolor);
                     } else if let Some(old) = *cell {
@@ -1389,21 +1417,20 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     // Encode subcell pairs into half-blocks: ▀ (fg=top,bg=bottom), ▄, █, or space.
     let mut lines: Vec<String> = Vec::new();
     for row_i in 0..canvas_h {
-        let top = &grid[row_i * 2];
-        let bot = &grid[row_i * 2 + 1];
+        let top = &grid[row_i * 2 * canvas_w..(row_i * 2 + 1) * canvas_w];
+        let bot = &grid[(row_i * 2 + 1) * canvas_w..(row_i * 2 + 2) * canvas_w];
         let mut line = String::new();
         for x in 0..canvas_w {
             match (top[x], bot[x]) {
                 (None, None) => line.push(' '),
-                (Some(c), None) => { line.push_str(&rgb_fg(c)); line.push('▀'); line.push_str("\x1b[0m"); }
-                (None, Some(c)) => { line.push_str(&rgb_fg(c)); line.push('▄'); line.push_str("\x1b[0m"); }
+                (Some(c), None) => { push_fg(&mut line, c); line.push('▀'); line.push_str("\x1b[0m"); }
+                (None, Some(c)) => { push_fg(&mut line, c); line.push('▄'); line.push_str("\x1b[0m"); }
                 (Some(ct), Some(cb)) => {
+                    push_fg(&mut line, ct);
                     if ct == cb {
-                        line.push_str(&rgb_fg(ct));
                         line.push('█');
                     } else {
-                        line.push_str(&rgb_fg(ct));
-                        line.push_str(&rgb_bg(cb));
+                        push_bg(&mut line, cb);
                         line.push('▀');
                     }
                     line.push_str("\x1b[0m");
@@ -1412,6 +1439,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
         }
         lines.push(line);
     }
+    app.globe_grid = grid;
     let yaw_deg = ((app.globe_yaw.to_degrees() % 360.0) + 360.0) % 360.0;
     lines.push(trunc(&format!("yaw {yaw_deg:.0}° · pitch {:.0}° · zoom {:.1}x · {} · {} markers · size ∝ severity", pitch.to_degrees(), app.globe_zoom, if app.globe_auto { "rotating (space pauses)" } else { "paused" }, app.globe_markers.len()), w));
     lines.push(trunc(&format!("selected: {}", if app.status.is_empty() { "(click a marker)".to_string() } else { app.status.clone() }), w));
