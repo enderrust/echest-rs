@@ -26,6 +26,22 @@ fn record_query_report_prune() {
     assert!(size_after < size_before, "VACUUM must return freed pages: {size_before} -> {size_after}");
 }
 #[test]
+fn timeline_limit_returns_elapsed_ordered_rows() {
+    let db = tmp("timeline-order");
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("run");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--limit", "5"]).output().unwrap();
+    assert!(t.status.success(), "{}", String::from_utf8_lossy(&t.stderr));
+    let s = String::from_utf8_lossy(&t.stdout);
+    let elapsed: Vec<f64> = s
+        .lines()
+        .filter(|l| l.starts_with('+'))
+        .map(|l| l[1..].split('s').next().unwrap().trim().parse::<f64>().expect("elapsed field"))
+        .collect();
+    assert_eq!(elapsed.len(), 5, "expected 5 timeline rows, got: {s}");
+    assert!(elapsed.windows(2).all(|w| w[0] <= w[1]), "timeline not ordered by elapsed: {elapsed:?}");
+}
+#[test]
 fn json_output_is_valid_shape() {
     let db = tmp("json");
     let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).output().expect("run");

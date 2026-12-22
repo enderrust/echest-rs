@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS events(
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
 ";
 
