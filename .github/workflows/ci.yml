@@ -15,6 +15,7 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       # NOTE: `cargo fmt --all -- --check` is deliberately not a gate: the
       # codebase does not pass it yet. Format before enabling it here.
       - run: cargo test --locked

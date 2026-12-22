@@ -7,13 +7,20 @@ cd "$(dirname "$0")/.."
 command -v cargo >/dev/null || { echo "error: cargo not found" >&2; exit 1; }
 command -v systemctl >/dev/null || { echo "error: systemctl not found" >&2; exit 1; }
 
-cargo install --locked --path .
+cargo build --release --locked
 
-# Resolve the binary cargo just installed. Prefer what is actually on PATH;
-# fall back to cargo's default bin dir when it is not on PATH yet.
+# Install the freshly built binary into cargo's bin dir. Using `cargo build`
+# plus an explicit install (instead of `cargo install`) reuses target/release
+# artifacts instead of rebuilding into cargo-install's private target dir.
+BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
+mkdir -p "$BIN_DIR"
+install -Dm755 target/release/echest "$BIN_DIR/echest"
+
+# Resolve the installed binary. Prefer what is actually on PATH; fall back to
+# the path we just installed to when the bin dir is not on PATH yet.
 ECHEST_BIN=$(command -v echest 2>/dev/null || true)
 if [ -z "$ECHEST_BIN" ]; then
-    ECHEST_BIN="${CARGO_HOME:-$HOME/.cargo}/bin/echest"
+    ECHEST_BIN="$BIN_DIR/echest"
 fi
 
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
