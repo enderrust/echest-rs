@@ -150,23 +150,32 @@ fn process_churn() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let spawned = 24;
-    let mut kids = Vec::new();
-    for _ in 0..spawned {
-        // 5s = at least two 2s scans even with scheduling jitter.
-        kids.push(Command::new(&helper).arg("5").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("churn child"));
+    let needle = format!("comm={comm}");
+    // Children outlive the wait below, and are killed+reaped on panic too.
+    let mut kids: Vec<common::ChildGuard> = (0..spawned)
+        .map(|_| common::ChildGuard::new(Command::new(&helper).arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("churn child")))
+        .collect();
+    // Wait until the recorder actually observed them instead of assuming scan
+    // timing: with 30s children every scan sees all of them, so the count is
+    // deterministic once it reaches `spawned`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, tl, _) = run(&["timeline", "--db", &db, "--kind", "process_start", "--json", "--limit", "500000"]);
+        let seen = tl.matches(&needle).count();
+        if seen >= spawned { break; }
+        assert!(std::time::Instant::now() < deadline, "recorder saw {seen}/{spawned} churn starts within 15s");
+        std::thread::sleep(Duration::from_millis(100));
     }
-    for mut k in kids { let _ = k.wait(); }
+    for k in kids.iter_mut() { k.kill(); }
+    for k in kids.iter_mut() { let _ = k.wait(); }
     let status = child.wait().expect("wait recorder");
     dog.disarm();
     assert!(status.success(), "recorder must survive churn");
     let (_, status, _) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
     let (_, timeline, _) = run(&["timeline", "--db", &db, "--json", "--limit", "500000"]);
-    let needle = format!("comm={comm}");
     let starts = count_events(&timeline, "process_start", &needle);
     let exits = count_events(&timeline, "process_exit", &needle);
-    // Each child lived 5s (> the 2s scan interval), so every spawned process
-    // must be seen once, and each exit observed after it.
     assert_eq!(starts, spawned, "process_start for {comm}: got {starts}, spawned {spawned}");
     assert_eq!(exits, spawned, "process_exit for {comm}: got {exits}, spawned {spawned}");
     eprintln!("churn: spawned={spawned} starts={starts} exits={exits}");
