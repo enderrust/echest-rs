@@ -6,6 +6,7 @@ mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -157,15 +158,19 @@ fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     if close <= open { return None; }
     let pid: i64 = s[..open].trim().parse().ok()?;
     let comm = s[open + 1..close].to_string();
-    let f: Vec<&str> = s[close + 1..].split_whitespace().collect(); // f[0] = field 3 (state)
-    if f.len() < 22 { return None; }
-    Some(ProcStat {
-        pid, comm,
-        utime: f.get(11)?.parse().ok()?,   // field 14
-        stime: f.get(12)?.parse().ok()?,   // field 15
-        starttime: f.get(19)?.parse().ok()?, // field 22
-        rss_pages: f.get(21)?.parse().ok()?, // field 24
-    })
+    // Field 3 is index 0 after ')': pick the four needed fields in one pass
+    // instead of collecting every token into a Vec.
+    let (mut utime, mut stime, mut starttime, mut rss_pages) = (None, None, None, None);
+    for (i, tok) in s[close + 1..].split_whitespace().enumerate() {
+        match i {
+            11 => utime = tok.parse().ok(),   // field 14
+            12 => stime = tok.parse().ok(),   // field 15
+            19 => starttime = tok.parse().ok(), // field 22
+            21 => rss_pages = tok.parse().ok(), // field 24
+            _ => {}
+        }
+    }
+    Some(ProcStat { pid, comm, utime: utime?, stime: stime?, starttime: starttime?, rss_pages: rss_pages? })
 }
 fn parse_hypr_line(line: &str) -> Option<(String, String)> {
     let (kind, data) = line.trim_end().split_once(">>")?;
@@ -186,9 +191,6 @@ fn parse_hypr_line(line: &str) -> Option<(String, String)> {
 
 // ---------- collectors ----------
 fn read(path: &str) -> Option<String> { std::fs::read_to_string(path).ok() }
-/// For files whose content may be arbitrary bytes (e.g. /proc/PID/stat comm):
-/// invalid UTF-8 must not hide the whole record.
-fn read_lossy(path: &str) -> Option<String> { std::fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned()) }
 fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
     match kind {
         "cpu" => read("/proc/stat").map(|s| parse_cpu(&s)).unwrap_or_else(|| vec![unavailable("cpu.total_ticks")]),
@@ -207,6 +209,11 @@ struct CollectState {
     snapshotted: bool, // first scan baselines pre-existing processes silently (one snapshot event)
     proc_last: HashMap<(i64, i64), (f64, f64)>, // last emitted (cpu_ticks, rss_bytes) per process
     battery_status: HashMap<String, String>,
+    // Reused every scan: a proc sweep must not allocate a path/String/Vec/HashSet
+    // per process just to read four numbers.
+    proc_path: String,
+    stat_buf: Vec<u8>,
+    seen: HashSet<(i64, i64)>,
 }
 /// Unchanged counters carry no information (report derives deltas): rows are
 /// emitted only on first sight or when cpu_ticks/rss actually changed.
@@ -219,17 +226,26 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let page = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64);
     let mut out = Vec::new();
     let mut snapshot_count: i64 = 0;
-    let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    state.seen.clear();
     let mut complete_scan = true; // a partial scan must never mass-declare exits
     let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
     for e in entries {
         let e = match e { Ok(e) => e, Err(_) => { complete_scan = false; continue; } };
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
-        // Lossy bytes: comm is arbitrary bytes and must not hide a process.
-        let Some(txt) = read_lossy(&format!("/proc/{pid}/stat")) else { continue }; // exited mid-scan: skip
-        let Some(p) = parse_proc_stat(&txt) else { continue };
+        state.proc_path.clear();
+        let _ = write!(state.proc_path, "/proc/{pid}/stat");
+        let Ok(mut f) = std::fs::File::open(&state.proc_path) else { continue }; // exited mid-scan: skip
+        state.stat_buf.clear();
+        if f.read_to_end(&mut state.stat_buf).is_err() { continue; }
+        // Lossy fallback only for invalid UTF-8: comm is arbitrary bytes and
+        // must not hide a process, but the common case allocates nothing.
+        let p = match std::str::from_utf8(&state.stat_buf) {
+            Ok(txt) => parse_proc_stat(txt),
+            Err(_) => parse_proc_stat(&String::from_utf8_lossy(&state.stat_buf)),
+        };
+        let Some(p) = p else { continue };
         let key = (p.pid, p.starttime);
-        seen.insert(key);
+        state.seen.insert(key);
         if let std::collections::hash_map::Entry::Vacant(e) = state.procs.entry(key) {
             if state.snapshotted {
                 let comm: String = p.comm.chars().take(64).collect();
@@ -259,7 +275,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
         // this round rather than emitting false process_exit events.
         return out;
     }
-    let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
+    let exited: Vec<_> = state.procs.keys().filter(|k| !state.seen.contains(k)).cloned().collect();
     for k in exited {
         // A skipped/failed stat read is not proof of exit: re-check the dir.
         if Path::new(&format!("/proc/{}", k.0)).exists() { continue; }
