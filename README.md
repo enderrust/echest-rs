@@ -33,6 +33,7 @@ does not pass it; format before adding it as a gate.
 ./target/release/echest timeline --limit 100         # chronological metrics+events
 ./target/release/echest timeline --since 10 --until 60 --metric cpu.user_ticks
 ./target/release/echest report                       # flags, peaks, top processes, gaps
+./target/release/echest freeze                       # reconstruct stalls: sample gaps + PSI/swap/OOM attribution
 ./target/release/echest watch                        # live summary, refreshes every 2s
 ./target/release/echest tui                          # interactive explorer (feat/tui branch)
 ./target/release/echest export                       # one session -> standalone .db file to share

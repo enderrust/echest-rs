@@ -6,6 +6,7 @@
 mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
@@ -81,19 +82,19 @@ fn next_deadline(prev: Instant, interval: Duration, now: Instant) -> Instant {
 // ---------- observations ----------
 #[derive(Debug, Clone, PartialEq)]
 enum Obs {
-    // Cow: every collector names its metric with a literal, so the common
-    // case must not allocate a String per sample.
-    Metric { metric: &'static str, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
+    // Cow: most collectors name their metric with a literal (no allocation),
+    // but computed names (e.g. PSI resource/kind) still fit without a separate type.
+    Metric { metric: Cow<'static, str>, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
     Event { kind: String, source: &'static str, payload: String },
 }
-fn m(metric: &'static str, value: f64, unit: &'static str) -> Obs {
-    Obs::Metric { metric, value: Some(value), unit, quality: "ok", labels: String::new() }
+fn m(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str) -> Obs {
+    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels: String::new() }
 }
-fn ml(metric: &'static str, value: f64, unit: &'static str, labels: String) -> Obs {
-    Obs::Metric { metric, value: Some(value), unit, quality: "ok", labels }
+fn ml(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str, labels: String) -> Obs {
+    Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels }
 }
-fn unavailable(metric: &'static str) -> Obs {
-    Obs::Metric { metric, value: None, unit: "", quality: "unavailable", labels: String::new() }
+fn unavailable(metric: impl Into<Cow<'static, str>>) -> Obs {
+    Obs::Metric { metric: metric.into(), value: None, unit: "", quality: "unavailable", labels: String::new() }
 }
 fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
     Obs::Event { kind: kind.into(), source, payload: payload.chars().take(512).collect() }
@@ -158,7 +159,78 @@ fn parse_netdev(s: &str) -> Vec<Obs> {
     }
     if out.is_empty() { vec![unavailable("net.rx_bytes")] } else { out }
 }
-struct ProcStat { pid: i64, comm: String, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
+const PSI_RESOURCES: [(&str, &str); 3] = [
+    ("cpu", "/proc/pressure/cpu"),
+    ("memory", "/proc/pressure/memory"),
+    ("io", "/proc/pressure/io"),
+];
+/// PSI: how much work stalled on CPU/memory/IO. Both smoothed averages and
+/// the cumulative `total` counter: the counter delta across a freeze still
+/// quantifies the stall even though the recorder could not sample during it.
+fn parse_psi(res: &str, s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        let Some(kind) = p.next() else { continue };
+        if kind != "some" && kind != "full" { continue; }
+        for kv in p {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            let Ok(val) = v.parse::<f64>() else { continue };
+            let (field, unit) = match k {
+                "avg10" => ("avg10", "pct"),
+                "avg60" => ("avg60", "pct"),
+                "avg300" => ("avg300", "pct"),
+                "total" => ("total_us", "us"),
+                _ => continue,
+            };
+            out.push(m(format!("psi.{res}.{kind}.{field}"), val, unit));
+        }
+    }
+    out
+}
+fn collect_psi() -> Vec<Obs> {
+    let mut out = Vec::new();
+    for (res, path) in PSI_RESOURCES {
+        match read(path) {
+            Some(s) => out.extend(parse_psi(res, &s)),
+            None => out.push(unavailable(format!("psi.{res}.some.avg10"))),
+        }
+    }
+    out
+}
+fn parse_loadavg(s: &str) -> Vec<Obs> {
+    let f: Vec<&str> = s.split_whitespace().collect();
+    let num = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok());
+    let mut out = Vec::new();
+    for (i, name) in ["load.1min", "load.5min", "load.15min"].into_iter().enumerate() {
+        if let Some(v) = num(i) { out.push(m(name, v, "load")); }
+    }
+    if let Some((run, total)) = f.get(3).and_then(|s| s.split_once('/')) {
+        if let Ok(v) = run.parse::<f64>() { out.push(m("proc.runnable", v, "count")); }
+        if let Ok(v) = total.parse::<f64>() { out.push(m("proc.total", v, "count")); }
+    }
+    if out.is_empty() { vec![unavailable("load.1min")] } else { out }
+}
+/// Cumulative kernel counters most tied to desktop stalls: swap thrash,
+/// major faults (page-cache misses) and OOM kills.
+const VMSTAT_METRICS: [(&str, &str); 4] = [
+    ("pswpin", "vm.swap_in_pages"),
+    ("pswpout", "vm.swap_out_pages"),
+    ("pgmajfault", "vm.major_faults"),
+    ("oom_kill", "vm.oom_kill"),
+];
+fn parse_vmstat(s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        let (Some(k), Some(v)) = (p.next(), p.next()) else { continue };
+        if let Some((_, name)) = VMSTAT_METRICS.iter().find(|(key, _)| *key == k) {
+            if let Ok(v) = v.parse::<f64>() { out.push(m(*name, v, "count")); }
+        }
+    }
+    if out.is_empty() { vec![unavailable("vm.oom_kill")] } else { out }
+}
+struct ProcStat { pid: i64, comm: String, state: char, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
 fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     // comm may contain spaces/parens: pid before first '(', rest after LAST ')'.
     let open = s.find('(')?;
@@ -168,9 +240,10 @@ fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     let comm = s[open + 1..close].to_string();
     // Field 3 is index 0 after ')': pick the four needed fields in one pass
     // instead of collecting every token into a Vec.
-    let (mut utime, mut stime, mut starttime, mut rss_pages) = (None, None, None, None);
+    let (mut state, mut utime, mut stime, mut starttime, mut rss_pages) = (None, None, None, None, None);
     for (i, tok) in s[close + 1..].split_whitespace().enumerate() {
         match i {
+            0 => state = tok.chars().next(),  // field 3 (state)
             11 => utime = tok.parse().ok(),   // field 14
             12 => stime = tok.parse().ok(),   // field 15
             19 => starttime = tok.parse().ok(), // field 22
@@ -178,7 +251,7 @@ fn parse_proc_stat(s: &str) -> Option<ProcStat> {
             _ => {}
         }
     }
-    Some(ProcStat { pid, comm, utime: utime?, stime: stime?, starttime: starttime?, rss_pages: rss_pages? })
+    Some(ProcStat { pid, comm, state: state?, utime: utime?, stime: stime?, starttime: starttime?, rss_pages: rss_pages? })
 }
 fn parse_hypr_line(line: &str) -> Option<(String, String)> {
     let (kind, data) = line.trim_end().split_once(">>")?;
@@ -206,6 +279,9 @@ fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
         "disk" => read("/proc/diskstats").map(|s| parse_diskstats(&s)).unwrap_or_else(|| vec![unavailable("disk.read_bytes")]),
         "net" => read("/proc/net/dev").map(|s| parse_netdev(&s)).unwrap_or_else(|| vec![unavailable("net.rx_bytes")]),
         "proc" => collect_procs(state),
+        "psi" => collect_psi(),
+        "loadavg" => read("/proc/loadavg").map(|s| parse_loadavg(&s)).unwrap_or_else(|| vec![unavailable("load.1min")]),
+        "vmstat" => read("/proc/vmstat").map(|s| parse_vmstat(&s)).unwrap_or_else(|| vec![unavailable("vm.oom_kill")]),
         "thermal" => collect_sensors(state, true),
         "battery" => collect_sensors(state, false),
         _ => vec![],
@@ -234,6 +310,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let page = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64);
     let mut out = Vec::new();
     let mut snapshot_count: i64 = 0;
+    let mut d_state: i64 = 0; // uninterruptible sleep: blocked on IO/swap, a classic freeze marker
     state.seen.clear();
     let mut complete_scan = true; // a partial scan must never mass-declare exits
     let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
@@ -263,6 +340,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             }
             e.insert(p.comm.clone());
         }
+        if p.state == 'D' { d_state += 1; }
         let cpu = p.utime + p.stime;
         let rss = p.rss_pages.max(0) as f64 * page;
         if proc_changed(&state.proc_last, key, cpu, rss) {
@@ -274,6 +352,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             state.proc_last.insert(key, (cpu, rss));
         }
     }
+    out.push(m("process.d_state", d_state as f64, "count"));
     if !state.snapshotted {
         out.push(ev("process_snapshot", "proc", format!("processes={snapshot_count}")));
         state.snapshotted = true;
@@ -540,11 +619,19 @@ fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(
         let mut sql = String::from("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES ");
         sql.push_str(&value_groups(chunk.len(), 8));
         let mut st = tx.prepare(&sql)?;
+        // Keep the borrowed metric names alive for the whole batch: &Cow is not
+        // ToSql, but &&str is, and these refs outlive execute().
+        let mut metric_refs: Vec<&str> = Vec::with_capacity(chunk.len());
+        for (_, r) in chunk {
+            if let Obs::Metric { metric, .. } = *r { metric_refs.push(metric.as_ref()); }
+        }
         let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 8);
+        let mut mi = 0;
         for (elapsed, r) in chunk {
-            if let Obs::Metric { metric, value, unit, quality, labels } = *r {
+            if let Obs::Metric { value, unit, quality, labels, .. } = *r {
                 vals.push(&session); vals.push(elapsed); vals.push(&wall);
-                vals.push(metric); vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
+                vals.push(&metric_refs[mi]); mi += 1;
+                vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
             }
         }
         st.execute(rusqlite::params_from_iter(vals))?;
@@ -740,6 +827,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     // Spec intervals (PROJECT_SPEC.md), deadlines reset without catch-up bursts.
     let mut sched: Vec<(&str, Duration, Instant)> = [
         ("cpu", 1), ("mem", 2), ("disk", 1), ("net", 2), ("proc", 2), ("thermal", 5), ("battery", 10),
+        ("psi", 1), ("loadavg", 2), ("vmstat", 2),
     ].iter().map(|(k, s)| (*k, Duration::from_secs(*s), Instant::now())).collect();
     let mut state = CollectState::default();
     let mut writes = WriteState::new();
@@ -1148,6 +1236,82 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     println!("\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- process.* rows emit only on change; absence means unchanged, not unavailable.\n- process_snapshot at session start stands in for pre-existing processes (no per-process start events).\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
     Ok(())
 }
+/// Counter value nearest to `at` (not after it when `before`, else not before).
+fn counter_at(conn: &Connection, session: i64, metric: &str, at: i64, before: bool) -> Option<f64> {
+    let (op, ord) = if before { ("<=", "DESC") } else { (">=", "ASC") };
+    conn.query_row(
+        &format!("SELECT value FROM metrics WHERE session_id=?1 AND metric=?2 AND elapsed_ns{op}?3 AND value IS NOT NULL ORDER BY elapsed_ns {ord} LIMIT 1"),
+        params![session, metric, at], |r| r.get(0)).optional().ok().flatten()
+}
+/// Delta of a cumulative counter across [from, to]: the increase that happened
+/// during a stall is still readable afterwards, even though nothing sampled it.
+fn counter_delta(conn: &Connection, session: i64, metric: &str, from: i64, to: i64) -> Option<f64> {
+    let a = counter_at(conn, session, metric, from, true)?;
+    let b = counter_at(conn, session, metric, to, false)?;
+    if b >= a { Some(b - a) } else { None }
+}
+fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Option<f64> {
+    let (mut total, mut idle) = (0.0, 0.0);
+    for name in CPU_METRICS {
+        if name == "cpu.guest_ticks" || name == "cpu.guest_nice_ticks" { continue; } // already inside user/nice
+        if let Some(d) = counter_delta(conn, session, name, from, to) {
+            total += d;
+            if name == "cpu.idle_ticks" || name == "cpu.iowait_ticks" { idle += d; }
+        }
+    }
+    (total > 0.0).then(|| ((total - idle) / total * 100.0).clamp(0.0, 100.0))
+}
+/// Reconstruct stalls from sample gaps: a gap means the recorder itself was
+/// starved, and cumulative counters read after it quantify what happened.
+fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = open_db_readonly(path)?;
+    let session = latest_session(&conn, session)?;
+    if session == 0 { println!("no sessions"); return Ok(()); }
+    // +0.5s tolerance: the 1s collector has scheduling jitter and a nominal
+    // 1s interval must not be reported as a stall.
+    let gap_ns = gap_seconds.max(1) * 1_000_000_000 + 500_000_000;
+    // cpu.idle_ticks is collected every second: the reference heartbeat.
+    let times: Vec<(i64, i64)> = {
+        let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns FROM metrics WHERE session_id=?1 AND metric='cpu.idle_ticks' ORDER BY elapsed_ns")?;
+        let rows = st.query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let gaps: Vec<((i64, i64), (i64, i64))> = times.windows(2)
+        .filter(|w| w[1].0 - w[0].0 > gap_ns)
+        .map(|w| (w[0], w[1])).collect();
+    if gaps.is_empty() {
+        println!("no stalls found in session {session} (no sample gap > {gap_seconds}s)");
+        return Ok(());
+    }
+    println!("# Echest stalls\nsession={session}\ngap threshold={gap_seconds}s\nstalls={}", gaps.len());
+    for (i, ((from_el, from_wall), (to_el, _))) in gaps.iter().enumerate() {
+        let dur = (*to_el - *from_el) as f64 / 1e9;
+        println!("\n## stall {} at {} (+{:.1}s), lasted {:.1}s", i + 1, fmt_time(*from_wall), *from_el as f64 / 1e9, dur);
+        let mut suspects: Vec<String> = Vec::new();
+        for (label, metric) in [("memory full", "psi.memory.full.total_us"), ("io full", "psi.io.full.total_us"), ("cpu some", "psi.cpu.some.total_us")] {
+            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
+                let secs = d / 1e6;
+                println!("  psi {label}: {secs:.1}s stalled");
+                if secs > dur * 0.5 { suspects.push(format!("{label} pressure")); }
+            }
+        }
+        if let Some(busy) = cpu_busy_in(&conn, session, *from_el, *to_el) {
+            println!("  cpu busy: {busy:.0}%");
+            if busy > 80.0 { suspects.push("cpu saturation".into()); }
+        }
+        for (label, metric) in [("swap in", "vm.swap_in_pages"), ("swap out", "vm.swap_out_pages"), ("major faults", "vm.major_faults"), ("oom kills", "vm.oom_kill")] {
+            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
+                if d > 0.0 { println!("  {label}: +{d:.0}"); }
+                if d > 0.0 && (metric.starts_with("vm.swap")) { suspects.push("swap thrash".into()); }
+                if d > 0.0 && metric == "vm.oom_kill" { suspects.push("OOM killer".into()); }
+            }
+        }
+        suspects.dedup();
+        println!("  likely: {}", if suspects.is_empty() { "no pressure signal; could be suspend/resume or a scheduler stall".to_string() } else { suspects.join(", ") });
+    }
+    println!("\n## Limitations\n- A gap also happens on suspend/resume: check the wall-clock span.\n- Counters are cumulative: the deltas cover the whole gap, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
+    Ok(())
+}
 /// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
 /// already counts them inside user/nice, so summing them double-counts.
 /// (dev=…, metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
@@ -1439,7 +1603,7 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "echest <record|status|timeline|report|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
+const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
 #[cfg(feature = "tui")]
 const USAGE_TUI: &str = "\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 const DEFAULT_ROTATE_SECONDS: u64 = 86_400; // rotate sessions daily by default
@@ -1459,7 +1623,7 @@ fn usage_err(msg: &str) -> ! {
     eprintln!("error: {msg}");
     usage()
 }
-const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind", "out", "rotate-seconds", "max-db-mb"];
+const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind", "out", "rotate-seconds", "max-db-mb", "gap-seconds"];
 /// Reject unknown flags and stray positionals instead of silently ignoring
 /// them (a `--second 5` typo must not start an indefinite recording).
 /// Supports --flag=value as well as --flag value.
@@ -1552,6 +1716,7 @@ fn main() {
             cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
         }
         "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
+        "freeze" => { validate_args(&args, &["db", "session", "gap-seconds"]); cmd_freeze(&db, session, opt_parsed(&args, "--gap-seconds").unwrap_or(3)) }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
         #[cfg(feature = "tui")]
@@ -1579,6 +1744,7 @@ mod tests {
         assert_eq!(p.utime, 100.0);
         assert_eq!(p.stime, 20.0);
         assert_eq!(p.starttime, 555);
+        assert_eq!(p.state, 'S');
         assert_eq!(p.rss_pages, 42); // field 24; 999 above is field 23 (vsize)
     }
     #[test]
@@ -1680,6 +1846,18 @@ mod tests {
     fn sqlite_uri_escapes_path() {
         assert_eq!(sqlite_uri(Path::new("/tmp/a b?#.db"), "ro").unwrap(), "file:/tmp/a%20b%3F%23.db?mode=ro");
         assert_eq!(sqlite_uri(Path::new("/data/echest.db"), "ro").unwrap(), "file:/data/echest.db?mode=ro");
+    }
+    #[test]
+    fn psi_loadavg_vmstat_parsers() {
+        let p = parse_psi("memory", "some avg10=1.50 avg60=0.25 avg300=0.01 total=123456\nfull avg10=0.75 avg60=0.10 avg300=0.00 total=65432\n");
+        assert!(p.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="psi.memory.some.avg10" && *v==1.5)));
+        assert!(p.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="psi.memory.full.total_us" && *v==65432.0)));
+        let l = parse_loadavg("0.52 0.58 0.59 2/1234 5678\n");
+        assert!(l.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="load.1min" && *v==0.52)));
+        assert!(l.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="proc.runnable" && *v==2.0)));
+        let vm = parse_vmstat("pswpin 10\npswpout 4\noom_kill 1\nnr_free_pages 99\n");
+        assert_eq!(vm.len(), 3);
+        assert!(vm.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="vm.oom_kill" && *v==1.0)));
     }
     #[test]
     fn meminfo_bytes() {

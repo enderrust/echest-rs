@@ -323,6 +323,28 @@ fn missing_home_and_db_is_an_error() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("HOME is unset"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 #[test]
+fn freeze_reports_stall_after_sigstop() {
+    // SIGSTOP the recorder: its sample cadence stalls exactly like a frozen
+    // desktop, leaving a gap that `freeze` must find and attribute.
+    let db = tmp("freeze");
+    let mut guard = common::ChildGuard::new(Command::new(bin())
+        .args(["record", "--db", &db, "--seconds", "8"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("recorder"));
+    common::wait_until_recording(&db, std::time::Duration::from_secs(10));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let pid = guard.id().to_string();
+    let _ = Command::new("kill").args(["-STOP", &pid]).status();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = Command::new("kill").args(["-CONT", &pid]).status();
+    let _ = guard.wait();
+    let out = Command::new(bin()).args(["freeze", "--db", &db, "--gap-seconds", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("stall 1") && s.contains("lasted"), "freeze output: {s}");
+    assert!(s.contains("likely:"), "{s}");
+    assert!(s.contains("psi"), "PSI attribution expected: {s}");
+}
+#[test]
 fn queries_work_while_recording() {
     let db = tmp("concurrent-read");
     let mut child = ChildGuard::new(Command::new(bin())
