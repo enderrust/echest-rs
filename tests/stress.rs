@@ -451,3 +451,49 @@ fn compositor_restart_reconnects() {
     }
     eprintln!("restart: workspace events={}", timeline.matches("\"kind\":\"workspace\"").count());
 }
+
+/// Another writer holds the database lock for seconds (retention VACUUMs a big
+/// file like that). Sampling must go on meanwhile and nothing may be dropped.
+#[test]
+fn locked_database_neither_stalls_nor_drops() {
+    let (db, _dir) = tmpdb("locked");
+    let mut child = common::ChildGuard::new(Command::new(bin()).args(["record", "--db", &db, "--seconds", "12"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("record"));
+    std::thread::sleep(Duration::from_secs(2));
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other.busy_timeout(Duration::from_secs(5)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    std::thread::sleep(Duration::from_secs(7));
+    other.execute_batch("COMMIT;").unwrap();
+    assert!(child.wait().unwrap().success());
+    let times: Vec<(i64, i64)> = other.prepare("SELECT elapsed_ns,wall_unix_ns FROM metrics WHERE metric='cpu.idle_ticks' ORDER BY elapsed_ns").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    let gap = times.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap() as f64 / 1e9;
+    assert!(gap < 2.0, "sampling stalled for {gap:.1}s while the database was locked");
+    let dropped: i64 = other.query_row("SELECT dropped_samples FROM sessions", [], |r| r.get(0)).unwrap();
+    assert_eq!(dropped, 0, "samples must wait for the lock, not be thrown away");
+    // Rows written late still carry the time they were taken.
+    for w in times.windows(2) {
+        let skew = ((w[1].1 - w[0].1) - (w[1].0 - w[0].0)).abs();
+        assert!(skew < 500_000_000, "wall clock and elapsed disagree by {}ms", skew / 1_000_000);
+    }
+}
+
+/// Rotation needs the write lock too: while someone else holds it, recording
+/// goes on in the old session and the switch happens afterwards.
+#[test]
+fn rotation_waits_for_a_locked_database() {
+    let (db, _dir) = tmpdb("lockedrotate");
+    let mut child = common::ChildGuard::new(Command::new(bin()).args(["record", "--db", &db, "--seconds", "10", "--rotate-seconds", "3"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("record"));
+    std::thread::sleep(Duration::from_secs(2));
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other.busy_timeout(Duration::from_secs(5)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    other.execute_batch("COMMIT;").unwrap();
+    assert!(child.wait().unwrap().success(), "a lock during rotation must not end the recording");
+    let (sessions, dropped): (i64, i64) = other.query_row("SELECT COUNT(*),SUM(dropped_samples) FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(sessions >= 2, "rotation must happen once the lock is gone");
+    assert_eq!(dropped, 0);
+}

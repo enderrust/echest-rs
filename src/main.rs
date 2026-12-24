@@ -647,7 +647,7 @@ fn value_groups(n: usize, cols: usize) -> String {
     }
     sql
 }
-fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
     let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Metric { .. }).then_some((*e, r))).collect();
     let mut n = 0;
     for chunk in selected.chunks(INSERT_CHUNK) {
@@ -660,11 +660,12 @@ fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(
         for (_, r) in chunk {
             if let Obs::Metric { metric, .. } = *r { metric_refs.push(metric.as_ref()); }
         }
+        let walls: Vec<i64> = chunk.iter().map(|(elapsed, _)| wall_origin + elapsed).collect();
         let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 8);
         let mut mi = 0;
         for (elapsed, r) in chunk {
             if let Obs::Metric { value, unit, quality, labels, .. } = *r {
-                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(&session); vals.push(elapsed); vals.push(&walls[mi]);
                 vals.push(&metric_refs[mi]); mi += 1;
                 vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
             }
@@ -674,17 +675,18 @@ fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(
     }
     Ok(n)
 }
-fn insert_events(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+fn insert_events(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
     let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Event { .. }).then_some((*e, r))).collect();
     let mut n = 0;
     for chunk in selected.chunks(INSERT_CHUNK) {
         let mut sql = String::from("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES ");
         sql.push_str(&value_groups(chunk.len(), 6));
         let mut st = tx.prepare(&sql)?;
+        let walls: Vec<i64> = chunk.iter().map(|(elapsed, _)| wall_origin + elapsed).collect();
         let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 6);
-        for (elapsed, r) in chunk {
+        for ((elapsed, r), wall) in chunk.iter().zip(&walls) {
             if let Obs::Event { kind, source, payload } = *r {
-                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(&session); vals.push(elapsed); vals.push(wall);
                 vals.push(kind); vals.push(source); vals.push(payload);
             }
         }
@@ -693,19 +695,22 @@ fn insert_events(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i
     }
     Ok(n)
 }
-fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
+/// Write one batch in one transaction. `origin` is the session's zero point:
+/// each row's wall time is derived from its own elapsed time, because a batch
+/// can be written long after its first row was sampled.
+fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
     // Immediate: take the write lock up front under busy_timeout instead of
     // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let wall = now_ns();
+    let wall_origin = now_ns() - origin.elapsed().as_nanos() as i64;
     let mut n = 0;
     // A periodic counter checkpoint rides this transaction instead of paying
     // its own commit + fsync.
     if let Some((dropped, inserted)) = counters {
         tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session])?;
     }
-    n += insert_metrics(&tx, session, wall, rows)?;
-    n += insert_events(&tx, session, wall, rows)?;
+    n += insert_metrics(&tx, session, wall_origin, rows)?;
+    n += insert_events(&tx, session, wall_origin, rows)?;
     tx.commit()?;
     Ok(n)
 }
@@ -736,47 +741,84 @@ fn drain_events(rx: &Receiver<EventMsg>, origin: Instant) -> Vec<(i64, Obs)> {
     }
     out
 }
-struct WriteState { inserted: u64, dropped: u64, retry_at: Instant, backoff: Duration, pending_counters: Option<(i64, i64)> }
+/// How long the recorder waits for the write lock. Short: waiting stops
+/// sampling, and a recorder that stops sampling reports its own stall.
+const RECORD_BUSY_WAIT: Duration = Duration::from_millis(100);
+/// Wait used where nothing is being sampled anyway: setup, rotation, shutdown.
+const SETUP_BUSY_WAIT: Duration = Duration::from_secs(5);
+/// Rows kept in memory while another writer holds the lock: about 20 minutes
+/// at the usual 80 rows/s. Beyond that the oldest are dropped and counted.
+const MAX_PENDING_ROWS: usize = 100_000;
+fn is_locked(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+}
+/// Per-session write bookkeeping: what landed, what was lost, when to retry.
+struct WriteState {
+    inserted: u64,
+    dropped: u64,
+    retry_at: Instant,
+    backoff: Duration,
+    lock_wait: bool, // the last attempt only hit a lock, so its rows are still pending
+    pending_counters: Option<(i64, i64)>,
+}
 impl WriteState {
-    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1), pending_counters: None } }
-    /// Persist a batch, or count it dropped. On storage failure (disk full,
-    /// I/O error) retries back off 1s→60s instead of failing every tick:
-    /// the recorder stays alive and honest, the error is printed per attempt.
-    fn try_insert(&mut self, conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) {
+    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1), lock_wait: false, pending_counters: None } }
+    /// Write out `rows` and empty it.
+    ///
+    /// A locked database is temporary (retention is running), so the rows stay
+    /// in `rows` for the next call. On a real storage failure (disk full, I/O
+    /// error) they are dropped and counted, and retries back off 1s→60s: the
+    /// recorder stays alive and honest, and the error is printed per attempt.
+    fn try_insert(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &mut Vec<(i64, Obs)>) {
         let now = Instant::now();
-        let counters = self.pending_counters.take();
         if now < self.retry_at {
-            self.dropped += rows.len() as u64;
-            if counters.is_some() { self.pending_counters = counters; } // retry with the next batch
+            if self.lock_wait { self.cap_pending(rows); } else { self.drop_rows(rows); }
             return;
         }
-        match insert_batch(conn, session, rows, counters) {
+        let counters = self.pending_counters.take();
+        match insert_batch(conn, session, origin, rows, counters) {
             Ok(n) => {
                 self.inserted += n as u64;
                 self.backoff = Duration::from_secs(1);
-                self.retry_at = now;
+                self.lock_wait = false;
+                rows.clear();
+            }
+            Err(e) if is_locked(&e) => {
+                self.pending_counters = counters;
+                self.lock_wait = true;
+                self.retry_at = now + FLUSH_INTERVAL;
+                self.cap_pending(rows);
             }
             Err(e) => {
                 log_err!("storage error (rows not persisted, backing off {}s): {e}", self.backoff.as_secs());
-                self.dropped += rows.len() as u64;
-                if counters.is_some() { self.pending_counters = counters; }
+                self.pending_counters = counters; // retry with the next batch
+                self.lock_wait = false;
+                self.drop_rows(rows);
                 self.retry_at = now + self.backoff;
                 self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
             }
         }
     }
+    /// Last write of a session: wait out a lock, and count what still fails.
+    fn insert_final(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &mut Vec<(i64, Obs)>) {
+        if self.lock_wait { self.retry_at = Instant::now(); }
+        self.try_insert(conn, session, origin, rows);
+        self.drop_rows(rows);
+    }
+    fn drop_rows(&mut self, rows: &mut Vec<(i64, Obs)>) {
+        self.dropped += rows.len() as u64;
+        rows.clear();
+    }
+    fn cap_pending(&mut self, rows: &mut Vec<(i64, Obs)>) {
+        let excess = rows.len().saturating_sub(MAX_PENDING_ROWS);
+        self.dropped += excess as u64;
+        rows.drain(..excess);
+    }
 }
-/// Rows are buffered and committed at most once per interval: each commit is
-/// a WAL write + fsync, and per-event commits turned an event burst into a
-/// burst of fsyncs on the recorder thread. Events are still drained every
-/// tick, so the bounded queue keeps moving.
+/// Rows are buffered and committed at most once per interval: per-event commits
+/// turned an event burst into a burst of WAL writes on the recorder thread.
+/// Events are still drained every tick, so the bounded queue keeps moving.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
-fn flush_pending(writes: &mut WriteState, conn: &mut Connection, session: i64, pending: &mut Vec<(i64, Obs)>, last_flush: &mut Instant) {
-    if pending.is_empty() { return; }
-    writes.try_insert(conn, session, pending);
-    pending.clear();
-    *last_flush = Instant::now();
-}
 fn install_signals() {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
@@ -850,14 +892,12 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         Ok(_) => {}
         Err(e) => log_err!("could not reconcile previous sessions (continuing): {e}"),
     }
-    if let Some(keep) = keep_sessions {
-        let pruned = prune_sessions(&mut conn, keep)?;
-        if pruned > 0 { log_out!("retention: pruned {pruned} old sessions (keep={keep})"); }
-    }
-    let pruned_size = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
-    if pruned_size > 0 { log_out!("retention: pruned {pruned_size} old sessions over size cap"); }
     conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
     let mut session = conn.last_insert_rowid();
+    conn.busy_timeout(RECORD_BUSY_WAIT)?;
+    // In the background, like after a rotation: a VACUUM of a big database must
+    // not delay the first samples after login.
+    let mut retention = Retention::spawn(&db_path, keep_sessions, max_db_bytes);
     let mut origin = Instant::now();
     let (tx, rx) = sync_channel::<EventMsg>(1024);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
@@ -878,7 +918,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let mut last_checkpoint = Instant::now();
     let mut pending: Vec<(i64, Obs)> = Vec::new();
     let mut last_flush = Instant::now();
-    let mut retention_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut rotate_at = origin.checked_add(rotate_after); // None: further away than the clock can count
     // checked_add: a huge --seconds overflows Instant and would panic. No
     // deadline is the honest reading of "longer than the clock can count".
     let deadline = seconds.and_then(|s| origin.checked_add(Duration::from_secs(s)));
@@ -887,38 +927,48 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     while !STOP.load(Ordering::SeqCst) {
         if deadline.is_some_and(|d| Instant::now() >= d) { break; }
         // Rotate sessions so one everlasting session cannot grow the DB without
-        // bound: flush+close this session, prune by count and by size, reopen.
-        if origin.elapsed() >= rotate_after {
-            let now_elapsed = origin.elapsed().as_nanos() as i64;
-            let mut tail: Vec<(i64, Obs)> = std::mem::take(&mut pending);
-            tail.extend(drain_events(&rx, origin));
-            let d = dropped.load(Ordering::Relaxed);
-            if d > dropped_seen {
-                tail.push((now_elapsed, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
-                dropped_seen = d;
+        // bound: open the next one, close this one, prune. Not while retention
+        // still runs: it holds the write lock these steps need.
+        if rotate_at.is_some_and(|t| Instant::now() >= t) && retention.as_ref().is_none_or(Retention::is_finished) {
+            // Open the new session first. If that fails (locked, disk full),
+            // keep using the current one and retry later instead of exiting.
+            match conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION]) {
+                Err(e) if is_locked(&e) => rotate_at = Some(Instant::now() + FLUSH_INTERVAL),
+                Err(e) => {
+                    log_err!("cannot start a new session (continuing in session {session}): {e}");
+                    rotate_at = Some(Instant::now() + Duration::from_secs(60));
+                }
+                Ok(_) => {
+                    let next_session = conn.last_insert_rowid();
+                    conn.busy_timeout(SETUP_BUSY_WAIT)?;
+                    let now_elapsed = origin.elapsed().as_nanos() as i64;
+                    pending.extend(drain_events(&rx, origin));
+                    let d = dropped.load(Ordering::Relaxed);
+                    if d > dropped_seen {
+                        pending.push((now_elapsed, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
+                        dropped_seen = d;
+                    }
+                    pending.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
+                    pending.push((now_elapsed, ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs()))));
+                    writes.insert_final(&mut conn, session, origin, &mut pending);
+                    // A failed close must not kill the recorder either: the row
+                    // stays OPEN, which is honest.
+                    if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
+                        log_err!("session close error (continuing): {e}");
+                    }
+                    session = next_session;
+                    origin = Instant::now();
+                    rotate_at = origin.checked_add(rotate_after);
+                    state = CollectState::default();
+                    writes = WriteState::new();
+                    dropped_baseline = d;
+                    last_checkpoint = Instant::now();
+                    last_flush = Instant::now();
+                    retention = Retention::spawn(&db_path, keep_sessions, max_db_bytes);
+                    log_out!("session rotated: recording session={session}");
+                }
             }
-            tail.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
-            tail.push((now_elapsed, ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs()))));
-            writes.try_insert(&mut conn, session, &tail);
-            // A failed close (e.g. disk full) must not kill the recorder:
-            // log it and rotate anyway; the row stays OPEN, which is honest.
-            if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
-                log_err!("session close error (continuing): {e}");
-            }
-            conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
-            session = conn.last_insert_rowid();
-            origin = Instant::now();
-            state = CollectState::default();
-            writes = WriteState::new();
-            dropped_baseline = d;
-            last_checkpoint = Instant::now();
-            last_flush = Instant::now();
-            // Retention (VACUUM!) must not stall collection. It runs on its own
-            // connection/thread; the new session is already inserted, and the
-            // active session is the newest, so +1 keeps it plus `keep` old ones.
-            retention_threads.push(spawn_retention(db_path.clone(), keep_sessions.map(|k| k.saturating_add(1)), max_db_bytes));
-            log_out!("session rotated: recording session={session}");
-            continue;
+            conn.busy_timeout(RECORD_BUSY_WAIT)?;
         }
         // Checkpoint live counters so `status` (and a later SIGKILL) never
         // reports a running session as inserted=0/dropped=0 for hours.
@@ -957,8 +1007,9 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         let collected = collect_if_due(&mut sched, &mut state);
         let el = origin.elapsed().as_nanos() as i64;
         pending.extend(collected.into_iter().map(|o| (el, o)));
-        if last_flush.elapsed() >= FLUSH_INTERVAL {
-            flush_pending(&mut writes, &mut conn, session, &mut pending, &mut last_flush);
+        if last_flush.elapsed() >= FLUSH_INTERVAL && !pending.is_empty() {
+            writes.try_insert(&mut conn, session, origin, &mut pending);
+            last_flush = Instant::now();
         }
     }
     // Settle: a reader thread may complete a send just after the first drain.
@@ -969,20 +1020,18 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let collected = collect_if_due(&mut sched, &mut state);
     let el = origin.elapsed().as_nanos() as i64;
     tail.extend(collected.into_iter().map(|o| (el, o)));
-    writes.try_insert(&mut conn, session, &tail);
+    // Retention holds the write lock the last rows need, so it goes first.
+    if let Some(r) = retention.take() { r.finish(); }
+    conn.busy_timeout(SETUP_BUSY_WAIT)?;
+    writes.insert_final(&mut conn, session, origin, &mut tail);
     let total_dropped = dropped.load(Ordering::Relaxed);
     let session_dropped = total_dropped - dropped_baseline;
     // Built after the tail insert, so it reports what actually landed.
     let stopped = ev("recorder_stopped", "core", format!("inserted={} dropped_events={session_dropped} storage_dropped={}", writes.inserted, writes.dropped));
-    writes.try_insert(&mut conn, session, &[(origin.elapsed().as_nanos() as i64, stopped)]);
+    writes.insert_final(&mut conn, session, origin, &mut vec![(origin.elapsed().as_nanos() as i64, stopped)]);
     let inserted = writes.inserted;
     let all_dropped = session_dropped + writes.dropped;
     let close = finish_session(&conn, session, all_dropped, inserted);
-    // Let rotation retention finish before the process exits; it may still be
-    // pruning in the background, and errors there are already non-fatal.
-    for h in retention_threads {
-        if h.join().is_err() { log_err!("retention worker panicked (continuing)"); }
-    }
     if close.is_ok() { optimize(&conn); }
     log_out!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
     close?; // systemd/scripts must see a failed close, after the honest summary
@@ -1499,8 +1548,11 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     }
     Ok(drop_ids.len())
 }
-/// Delete oldest sessions until db+wal fits `max_bytes`. Never deletes the
-/// last remaining session (a recorder with zero sessions has nothing to show).
+/// The live session and the one before it: after a crash or a forced reboot,
+/// that one holds what the user is about to look for.
+const KEEP_MIN_SESSIONS: i64 = 2;
+/// Delete oldest sessions until db+wal fits `max_bytes`, but never the newest
+/// KEEP_MIN_SESSIONS.
 /// Deletes are batched and reclaimed once: a VACUUM per deleted session made
 /// pruning O(sessions) full DB rewrites. The post-VACUUM size is estimated
 /// from the freelist so we stop at the cap instead of deleting to the last
@@ -1515,7 +1567,7 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     loop {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        if count <= 1 || total_size() <= max_bytes { break; }
+        if count <= KEEP_MIN_SESSIONS || total_size() <= max_bytes || STOP.load(Ordering::SeqCst) { break; }
         let oldest: i64 = conn.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0))?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM metrics WHERE session_id=?1", params![oldest])?;
@@ -1539,28 +1591,61 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         optimize(conn);
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-        if count > 1 && total_size() > max_bytes {
+        if count > KEEP_MIN_SESSIONS && total_size() > max_bytes {
             return Err(format!("retention: still over size cap after VACUUM ({} > {max_bytes} bytes, {count} sessions)", total_size()).into());
         }
     }
     Ok(pruned)
 }
-/// Rotation retention on a short-lived thread with its own connection: the
-/// recorder keeps draining events while VACUUM runs. Errors are non-fatal.
-fn spawn_retention(db_path: PathBuf, keep_sessions: Option<i64>, max_db_bytes: u64) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+/// Retention on its own thread and connection, so sampling goes on while VACUUM
+/// rewrites the file. Runs after a session was opened. Errors are not fatal.
+struct Retention {
+    thread: std::thread::JoinHandle<()>,
+    interrupt: std::sync::Arc<std::sync::Mutex<Option<rusqlite::InterruptHandle>>>,
+}
+impl Retention {
+    /// `keep_sessions` counts finished sessions; the live one comes on top.
+    /// None when the thread could not be started (retried at the next rotation).
+    fn spawn(db_path: &Path, keep_sessions: Option<i64>, max_db_bytes: u64) -> Option<Self> {
+        let db_path = db_path.to_path_buf();
+        let interrupt = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = interrupt.clone();
+        let run = move || -> CmdResult {
             let mut conn = open_db(&db_path)?;
+            if let Ok(mut s) = slot.lock() { *s = Some(conn.get_interrupt_handle()); }
             if let Some(keep) = keep_sessions {
-                let n = prune_sessions(&mut conn, keep)?;
-                if n > 0 { log_out!("retention: pruned {n} old sessions (keep={})", keep.saturating_sub(1)); }
+                let n = prune_sessions(&mut conn, keep.saturating_add(1))?;
+                if n > 0 { log_out!("retention: pruned {n} old sessions (keep={keep})"); }
             }
             let n = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
             if n > 0 { log_out!("retention: pruned {n} old sessions over size cap"); }
             Ok(())
-        })();
-        if let Err(e) = res { log_err!("retention error (continuing): {e}"); }
-    })
+        };
+        // Builder, not thread::spawn: that one panics when the system is out of
+        // threads or memory, exactly when a recorder has to keep going.
+        let spawned = std::thread::Builder::new().name("retention".into()).spawn(move || {
+            match run() {
+                Err(e) if !STOP.load(Ordering::SeqCst) => log_err!("retention error (continuing): {e}"),
+                _ => {} // done, or interrupted by shutdown
+            }
+        });
+        match spawned {
+            Ok(thread) => Some(Self { thread, interrupt }),
+            Err(e) => { log_err!("cannot start retention (continuing): {e}"); None }
+        }
+    }
+    fn is_finished(&self) -> bool { self.thread.is_finished() }
+    /// Wait for it. On a stop signal, interrupt SQLite instead: a long VACUUM
+    /// would hold up logout, and an interrupted one just rolls back.
+    fn finish(self) {
+        while !self.thread.is_finished() {
+            if STOP.load(Ordering::SeqCst) {
+                if let Some(h) = self.interrupt.lock().ok().as_ref().and_then(|s| s.as_ref()) { h.interrupt(); }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.thread.join();
+    }
 }
 fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
@@ -1941,7 +2026,7 @@ mod tests {
         for s in 1..=10i64 {
             conn.execute("INSERT INTO sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version) VALUES(?1,0,1,1)", params![s]).unwrap();
             let rows: Vec<(i64, Obs)> = (0..5000).map(|i| (i, ml("disk.read_bytes", i as f64, "bytes", format!("dev=disk{i}")))).collect();
-            insert_batch(&mut conn, s, &rows, None).unwrap();
+            insert_batch(&mut conn, s, Instant::now(), &rows, None).unwrap();
         }
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         let full = std::fs::metadata(&db).unwrap().len();

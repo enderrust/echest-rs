@@ -103,7 +103,7 @@ before you share it.
 - It cannot explain kernel panics.
 - Desktop events are Hyprland only. The other metrics work on any Linux desktop.
 - The size limit is checked at startup and once a day, and never deletes the
-  current session, so the database can go over 512 MB in between.
+  current session or the one before it, so the database can go over 512 MB.
 
 ## How it works
 
