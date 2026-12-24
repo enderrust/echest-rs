@@ -1,5 +1,7 @@
 # Echest
 
+# EXPERIMENT DO NOT EXPECT UPDATES
+
 A local-first Linux incident recorder. It continuously records a bounded
 history of system metrics (CPU, memory, processes, disk, network,
 thermal, battery) and Hyprland events into a local SQLite database, so
