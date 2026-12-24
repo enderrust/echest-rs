@@ -1358,9 +1358,35 @@ fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Option<f6
     }
     (total > 0.0).then(|| ((total - idle) / total * 100.0).clamp(0.0, 100.0))
 }
-/// Reconstruct stalls from sample gaps: a gap means the recorder itself was
-/// starved, and cumulative counters read after it quantify what happened.
-/// Suspend does not show up here: elapsed_ns comes from CLOCK_MONOTONIC, which
+/// Share of a period that work must have spent waiting before we blame it.
+const PRESSURE_SHARE: f64 = 0.4;
+/// Swapped pages per second that count as thrashing: 4 MB/s. Any busy system
+/// moves a few pages now and then.
+const THRASH_PAGES_PER_S: f64 = 1000.0;
+/// Merge back-to-back intervals in which a cumulative "stalled µs" counter grew
+/// by at least PRESSURE_SHARE of the time, keeping runs of `min_ns` or longer.
+/// Intervals over `gap_ns` are left out: those are stalls and listed as such.
+fn pressure_runs(samples: &[(i64, f64)], min_ns: i64, gap_ns: i64) -> Vec<(i64, i64)> {
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for w in samples.windows(2) {
+        let ((from, a), (to, b)) = (w[0], w[1]);
+        let dt = to - from;
+        if dt <= 0 || dt > gap_ns || (b - a) * 1000.0 < dt as f64 * PRESSURE_SHARE { continue; }
+        match runs.last_mut() {
+            Some(r) if r.1 == from => r.1 = to,
+            _ => runs.push((from, to)),
+        }
+    }
+    runs.retain(|(from, to)| to - from >= min_ns);
+    runs
+}
+/// Find periods in which the desktop was probably stuck, two ways:
+/// - stall: a gap in the samples, so even the recorder could not run. The
+///   cumulative counters read after it still tell what happened during it.
+/// - slowdown: the recorder kept up, but the kernel reports everything that
+///   wanted to run was waiting for memory.
+///
+/// Suspend shows up as neither: elapsed_ns comes from CLOCK_MONOTONIC, which
 /// stops while the machine sleeps.
 fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
@@ -1368,47 +1394,52 @@ fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut imp
     if session == 0 { outln!(out, "no sessions"); return Ok(()); }
     // +0.5s tolerance: the 1s collector has scheduling jitter and a nominal
     // 1s interval must not be reported as a stall.
-    let gap_ns = gap_seconds.saturating_mul(1_000_000_000).saturating_add(500_000_000);
-    // cpu.idle_ticks is collected every second: the reference heartbeat.
-    let times: Vec<(i64, i64)> = {
-        let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns FROM metrics WHERE session_id=?1 AND metric='cpu.idle_ticks' ORDER BY elapsed_ns")?;
-        let rows = st.query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.filter_map(|r| r.ok()).collect()
+    let min_ns = gap_seconds.saturating_mul(1_000_000_000);
+    let gap_ns = min_ns.saturating_add(500_000_000);
+    let series = |metric: &str| -> rusqlite::Result<Vec<(i64, f64)>> {
+        conn.prepare("SELECT elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric=?2 AND value IS NOT NULL ORDER BY elapsed_ns")?
+            .query_map(params![session, metric], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     };
-    let gaps: Vec<((i64, i64), (i64, i64))> = times.windows(2)
+    // cpu.idle_ticks is collected every second: the reference heartbeat.
+    let mut found: Vec<(i64, i64, &str)> = series("cpu.idle_ticks")?.windows(2)
         .filter(|w| w[1].0 - w[0].0 > gap_ns)
-        .map(|w| (w[0], w[1])).collect();
-    if gaps.is_empty() {
-        outln!(out, "no stalls found in session {session} (no sample gap > {gap_seconds}s)");
+        .map(|w| (w[0].0, w[1].0, "stall")).collect();
+    let stalls = found.len();
+    found.extend(pressure_runs(&series("psi.memory.full.total_us")?, min_ns, gap_ns).into_iter().map(|(from, to)| (from, to, "slowdown")));
+    if found.is_empty() {
+        outln!(out, "no stalls found in session {session} (no sample gap or memory pressure > {gap_seconds}s)");
         return Ok(());
     }
-    outln!(out, "# Echest stalls\nsession={session}\ngap threshold={gap_seconds}s\nstalls={}", gaps.len());
-    for (i, ((from_el, from_wall), (to_el, _))) in gaps.iter().enumerate() {
-        let dur = (*to_el - *from_el) as f64 / 1e9;
-        outln!(out, "\n## stall {} at {} (+{:.1}s), lasted {:.1}s", i + 1, fmt_time(*from_wall), *from_el as f64 / 1e9, dur);
+    outln!(out, "# Echest stalls\nsession={session}\nthreshold={gap_seconds}s\nstalls={stalls} slowdowns={}", found.len() - stalls);
+    found.sort_unstable();
+    for (i, &(from, to, what)) in found.iter().enumerate() {
+        let dur = (to - from) as f64 / 1e9;
+        let wall: i64 = conn.query_row("SELECT wall_unix_ns FROM metrics WHERE session_id=?1 AND elapsed_ns=?2 LIMIT 1", params![session, from], |r| r.get(0))?;
+        outln!(out, "\n## {what} {} at {} (+{:.1}s), lasted {dur:.1}s", i + 1, fmt_time(wall), from as f64 / 1e9);
         let mut suspects: Vec<String> = Vec::new();
         for (label, metric) in [("memory full", "psi.memory.full.total_us"), ("io full", "psi.io.full.total_us"), ("cpu some", "psi.cpu.some.total_us")] {
-            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
+            if let Some(d) = counter_delta(&conn, session, metric, from, to) {
                 let secs = d / 1e6;
                 outln!(out, "  psi {label}: {secs:.1}s stalled");
-                if secs > dur * 0.5 { suspects.push(format!("{label} pressure")); }
+                if secs >= dur * PRESSURE_SHARE { suspects.push(format!("{label} pressure")); }
             }
         }
-        if let Some(busy) = cpu_busy_in(&conn, session, *from_el, *to_el) {
+        if let Some(busy) = cpu_busy_in(&conn, session, from, to) {
             outln!(out, "  cpu busy: {busy:.0}%");
             if busy > 80.0 { suspects.push("cpu saturation".into()); }
         }
         for (label, metric) in [("swap in", "vm.swap_in_pages"), ("swap out", "vm.swap_out_pages"), ("major faults", "vm.major_faults"), ("oom kills", "vm.oom_kill")] {
-            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
-                if d > 0.0 { outln!(out, "  {label}: +{d:.0}"); }
-                if d > 0.0 && (metric.starts_with("vm.swap")) { suspects.push("swap thrash".into()); }
-                if d > 0.0 && metric == "vm.oom_kill" { suspects.push("OOM killer".into()); }
+            if let Some(d) = counter_delta(&conn, session, metric, from, to).filter(|d| *d > 0.0) {
+                outln!(out, "  {label}: +{d:.0}");
+                if metric.starts_with("vm.swap") && d / dur >= THRASH_PAGES_PER_S { suspects.push("swap thrash".into()); }
+                if metric == "vm.oom_kill" { suspects.push("OOM killer".into()); }
             }
         }
-        suspects.dedup();
+        suspects.dedup(); // swap in and swap out name the same suspect
         outln!(out, "  likely: {}", if suspects.is_empty() { "no pressure signal; the recorder was paused or not scheduled".to_string() } else { suspects.join(", ") });
+        outln!(out, "  look closer: echest tui --session {session} --since {} --until {}", (from / 1_000_000_000 - 10).max(0), to / 1_000_000_000 + 10);
     }
-    outln!(out, "\n## Limitations\n- Counters are cumulative: the deltas cover the whole gap, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
+    outln!(out, "\n## Limitations\n- Counters are cumulative: the deltas cover the whole period, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
     Ok(())
 }
 /// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
@@ -2103,6 +2134,17 @@ mod tests {
         p.sample("pid=2 starttime=9 comm=sh", 197.0); // 197 ticks before the first scan
         p.sample("pid=2 starttime=9 comm=build", 596.0); // exec renamed it: still one process
         assert_eq!(p.top(5), vec![("build", (2, 9), 596.0), ("old", (1, 5), 10.0)]);
+    }
+    #[test]
+    fn pressure_runs_merge_and_filter() {
+        let s = 1_000_000_000i64;
+        // µs stalled so far, sampled every second: quiet, 4s of ~70%, quiet, 1s blip.
+        let v = [0.0, 0.0, 7e5, 14e5, 21e5, 28e5, 28e5, 28e5, 36e5, 36e5];
+        let samples: Vec<(i64, f64)> = v.iter().enumerate().map(|(i, v)| (i as i64 * s, *v)).collect();
+        assert_eq!(pressure_runs(&samples, 3 * s, 3 * s + s / 2), vec![(s, 5 * s)]);
+        // A sample gap is a stall, not a slowdown, however bad the pressure was.
+        assert!(pressure_runs(&[(0, 0.0), (8 * s, 65e5)], 3 * s, 3 * s + s / 2).is_empty());
+        assert!(pressure_runs(&[], s, s).is_empty());
     }
     #[test]
     fn meminfo_bytes() {

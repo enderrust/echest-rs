@@ -52,15 +52,18 @@ its memory limit (first of two stalls shown):
   cpu busy: 5%
   swap in: +4
   major faults: +4
-  likely: memory full pressure, swap thrash
+  likely: memory full pressure
+  look closer: echest tui --session 1 --since 16 --until 44
 ```
 
 The CPU was idle and the disk was quiet, but for 6.5 of those 8.2 seconds work
-was stuck waiting for memory. That is the cause. "Swap thrash" is only a hint
-here: any swapping at all triggers it, and this was four pages.
+was stuck waiting for memory. That is the cause.
 
-Then run `echest tui` and look around that time to see which processes were
-active. The GIF above shows the same recording.
+A **stall** means even Echest could not run. A **slowdown** means it could, but
+everything else was mostly waiting for memory.
+
+Run the `look closer` command to see which processes were active around that
+time. The GIF above shows the same recording.
 
 ## Commands
 
@@ -96,9 +99,9 @@ before you share it.
 
 ## Limitations
 
-- `freeze` looks for moments when Echest itself could not run. If your desktop
-  stutters but the recorder keeps up, it reports no stalls; use `tui` or
-  `report` instead.
+- `freeze` finds moments when Echest itself could not run, and long memory
+  pressure. A stutter from a busy disk, the CPU or the graphics driver can go
+  unnoticed; use `tui` or `report` for those.
 - It matches things by time. That points to likely causes, not proof.
 - It cannot explain kernel panics.
 - Desktop events are Hyprland only. The other metrics work on any Linux desktop.
