@@ -2,8 +2,13 @@
 name = "echest"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.82"
 description = "Local-first Linux incident recorder (prototype)"
 license = "MIT"
+
+[features]
+default = ["tui"]
+tui = []
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -11,3 +16,6 @@ libc = "0.2"
 
 [profile.release]
 lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

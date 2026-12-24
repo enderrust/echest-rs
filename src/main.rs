@@ -2,12 +2,19 @@
 //! Std-only collectors + one blocking Hyprland reader thread + SQLite.
 //! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
 
-use rusqlite::{params, Connection};
+#[cfg(feature = "tui")]
+mod tui;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
@@ -16,28 +23,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst); }
 
+const SCHEMA_VERSION: i64 = 1;
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id INTEGER PRIMARY KEY,
   started_at_unix_ns INTEGER NOT NULL,
   ended_at_unix_ns INTEGER,
   schema_version INTEGER NOT NULL,
   dropped_samples INTEGER NOT NULL DEFAULT 0,
-  inserted_samples INTEGER NOT NULL DEFAULT 0);
+  inserted_samples INTEGER NOT NULL DEFAULT 0,
+  metrics_count INTEGER NOT NULL DEFAULT 0,
+  events_count INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS metrics(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '',
   quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id INTEGER NOT NULL REFERENCES sessions(id),
+  id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
-CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
+CREATE INDEX IF NOT EXISTS idx_m_quality ON metrics(session_id,metric,quality);
 ";
 
 // ---------- time ----------
@@ -71,16 +82,18 @@ fn next_deadline(prev: Instant, interval: Duration, now: Instant) -> Instant {
 // ---------- observations ----------
 #[derive(Debug, Clone, PartialEq)]
 enum Obs {
-    Metric { metric: String, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
+    // Cow: most collectors name their metric with a literal (no allocation),
+    // but computed names (e.g. PSI resource/kind) still fit without a separate type.
+    Metric { metric: Cow<'static, str>, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
     Event { kind: String, source: &'static str, payload: String },
 }
-fn m(metric: &str, value: f64, unit: &'static str) -> Obs {
+fn m(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str) -> Obs {
     Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels: String::new() }
 }
-fn ml(metric: &str, value: f64, unit: &'static str, labels: String) -> Obs {
+fn ml(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str, labels: String) -> Obs {
     Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels }
 }
-fn unavailable(metric: &str) -> Obs {
+fn unavailable(metric: impl Into<Cow<'static, str>>) -> Obs {
     Obs::Metric { metric: metric.into(), value: None, unit: "", quality: "unavailable", labels: String::new() }
 }
 fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
@@ -88,12 +101,15 @@ fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
 }
 
 // ---------- parsers (pure, tested) ----------
+const CPU_METRICS: [&str; 10] = [
+    "cpu.user_ticks", "cpu.nice_ticks", "cpu.system_ticks", "cpu.idle_ticks", "cpu.iowait_ticks",
+    "cpu.irq_ticks", "cpu.softirq_ticks", "cpu.steal_ticks", "cpu.guest_ticks", "cpu.guest_nice_ticks",
+];
 fn parse_cpu(s: &str) -> Vec<Obs> {
-    let names = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal", "guest", "guest_nice"];
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("cpu ") {
-            return rest.split_whitespace().zip(names).filter_map(|(v, n)| {
-                v.parse::<f64>().ok().map(|x| m(&format!("cpu.{n}_ticks"), x, "ticks"))
+            return rest.split_whitespace().zip(CPU_METRICS).filter_map(|(v, name)| {
+                v.parse::<f64>().ok().map(|x| m(name, x, "ticks"))
             }).collect();
         }
     }
@@ -143,7 +159,78 @@ fn parse_netdev(s: &str) -> Vec<Obs> {
     }
     if out.is_empty() { vec![unavailable("net.rx_bytes")] } else { out }
 }
-struct ProcStat { pid: i64, comm: String, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
+const PSI_RESOURCES: [(&str, &str); 3] = [
+    ("cpu", "/proc/pressure/cpu"),
+    ("memory", "/proc/pressure/memory"),
+    ("io", "/proc/pressure/io"),
+];
+/// PSI: how much work stalled on CPU/memory/IO. Both smoothed averages and
+/// the cumulative `total` counter: the counter delta across a freeze still
+/// quantifies the stall even though the recorder could not sample during it.
+fn parse_psi(res: &str, s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        let Some(kind) = p.next() else { continue };
+        if kind != "some" && kind != "full" { continue; }
+        for kv in p {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            let Ok(val) = v.parse::<f64>() else { continue };
+            let (field, unit) = match k {
+                "avg10" => ("avg10", "pct"),
+                "avg60" => ("avg60", "pct"),
+                "avg300" => ("avg300", "pct"),
+                "total" => ("total_us", "us"),
+                _ => continue,
+            };
+            out.push(m(format!("psi.{res}.{kind}.{field}"), val, unit));
+        }
+    }
+    out
+}
+fn collect_psi() -> Vec<Obs> {
+    let mut out = Vec::new();
+    for (res, path) in PSI_RESOURCES {
+        match read(path) {
+            Some(s) => out.extend(parse_psi(res, &s)),
+            None => out.push(unavailable(format!("psi.{res}.some.avg10"))),
+        }
+    }
+    out
+}
+fn parse_loadavg(s: &str) -> Vec<Obs> {
+    let f: Vec<&str> = s.split_whitespace().collect();
+    let num = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok());
+    let mut out = Vec::new();
+    for (i, name) in ["load.1min", "load.5min", "load.15min"].into_iter().enumerate() {
+        if let Some(v) = num(i) { out.push(m(name, v, "load")); }
+    }
+    if let Some((run, total)) = f.get(3).and_then(|s| s.split_once('/')) {
+        if let Ok(v) = run.parse::<f64>() { out.push(m("proc.runnable", v, "count")); }
+        if let Ok(v) = total.parse::<f64>() { out.push(m("proc.total", v, "count")); }
+    }
+    if out.is_empty() { vec![unavailable("load.1min")] } else { out }
+}
+/// Cumulative kernel counters most tied to desktop stalls: swap thrash,
+/// major faults (page-cache misses) and OOM kills.
+const VMSTAT_METRICS: [(&str, &str); 4] = [
+    ("pswpin", "vm.swap_in_pages"),
+    ("pswpout", "vm.swap_out_pages"),
+    ("pgmajfault", "vm.major_faults"),
+    ("oom_kill", "vm.oom_kill"),
+];
+fn parse_vmstat(s: &str) -> Vec<Obs> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let mut p = line.split_whitespace();
+        let (Some(k), Some(v)) = (p.next(), p.next()) else { continue };
+        if let Some((_, name)) = VMSTAT_METRICS.iter().find(|(key, _)| *key == k) {
+            if let Ok(v) = v.parse::<f64>() { out.push(m(*name, v, "count")); }
+        }
+    }
+    if out.is_empty() { vec![unavailable("vm.oom_kill")] } else { out }
+}
+struct ProcStat { pid: i64, comm: String, state: char, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
 fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     // comm may contain spaces/parens: pid before first '(', rest after LAST ')'.
     let open = s.find('(')?;
@@ -151,15 +238,20 @@ fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     if close <= open { return None; }
     let pid: i64 = s[..open].trim().parse().ok()?;
     let comm = s[open + 1..close].to_string();
-    let f: Vec<&str> = s[close + 1..].split_whitespace().collect(); // f[0] = field 3 (state)
-    if f.len() < 22 { return None; }
-    Some(ProcStat {
-        pid, comm,
-        utime: f.get(11)?.parse().ok()?,   // field 14
-        stime: f.get(12)?.parse().ok()?,   // field 15
-        starttime: f.get(19)?.parse().ok()?, // field 22
-        rss_pages: f.get(21)?.parse().ok()?, // field 24
-    })
+    // Field 3 is index 0 after ')': pick the four needed fields in one pass
+    // instead of collecting every token into a Vec.
+    let (mut state, mut utime, mut stime, mut starttime, mut rss_pages) = (None, None, None, None, None);
+    for (i, tok) in s[close + 1..].split_whitespace().enumerate() {
+        match i {
+            0 => state = tok.chars().next(),  // field 3 (state)
+            11 => utime = tok.parse().ok(),   // field 14
+            12 => stime = tok.parse().ok(),   // field 15
+            19 => starttime = tok.parse().ok(), // field 22
+            21 => rss_pages = tok.parse().ok(), // field 24
+            _ => {}
+        }
+    }
+    Some(ProcStat { pid, comm, state: state?, utime: utime?, stime: stime?, starttime: starttime?, rss_pages: rss_pages? })
 }
 fn parse_hypr_line(line: &str) -> Option<(String, String)> {
     let (kind, data) = line.trim_end().split_once(">>")?;
@@ -170,6 +262,9 @@ fn parse_hypr_line(line: &str) -> Option<(String, String)> {
         // closewindow>>ADDR,TITLE  |  activewindow>>CLASS,TITLE
         "closewindow" => data.split(',').next().unwrap_or("").into(),
         "activewindow" => data.split(',').next().unwrap_or("").into(),
+        // windowtitle>>TITLE | windowtitlev2>>ADDR,TITLE: titles are never stored.
+        "windowtitle" => String::new(),
+        "windowtitlev2" => data.split(',').next().unwrap_or("").into(),
         _ => data.chars().take(256).collect(),
     };
     Some((kind.to_string(), payload))
@@ -184,6 +279,9 @@ fn collect(kind: &str, state: &mut CollectState) -> Vec<Obs> {
         "disk" => read("/proc/diskstats").map(|s| parse_diskstats(&s)).unwrap_or_else(|| vec![unavailable("disk.read_bytes")]),
         "net" => read("/proc/net/dev").map(|s| parse_netdev(&s)).unwrap_or_else(|| vec![unavailable("net.rx_bytes")]),
         "proc" => collect_procs(state),
+        "psi" => collect_psi(),
+        "loadavg" => read("/proc/loadavg").map(|s| parse_loadavg(&s)).unwrap_or_else(|| vec![unavailable("load.1min")]),
+        "vmstat" => read("/proc/vmstat").map(|s| parse_vmstat(&s)).unwrap_or_else(|| vec![unavailable("vm.oom_kill")]),
         "thermal" => collect_sensors(state, true),
         "battery" => collect_sensors(state, false),
         _ => vec![],
@@ -195,6 +293,11 @@ struct CollectState {
     snapshotted: bool, // first scan baselines pre-existing processes silently (one snapshot event)
     proc_last: HashMap<(i64, i64), (f64, f64)>, // last emitted (cpu_ticks, rss_bytes) per process
     battery_status: HashMap<String, String>,
+    // Reused every scan: a proc sweep must not allocate a path/String/Vec/HashSet
+    // per process just to read four numbers.
+    proc_path: String,
+    stat_buf: Vec<u8>,
+    seen: HashSet<(i64, i64)>,
 }
 /// Unchanged counters carry no information (report derives deltas): rows are
 /// emitted only on first sight or when cpu_ticks/rss actually changed.
@@ -207,14 +310,27 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let page = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64);
     let mut out = Vec::new();
     let mut snapshot_count: i64 = 0;
-    let mut seen: HashSet<(i64, i64)> = HashSet::new();
+    let mut d_state: i64 = 0; // uninterruptible sleep: blocked on IO/swap, a classic freeze marker
+    state.seen.clear();
+    let mut complete_scan = true; // a partial scan must never mass-declare exits
     let Ok(entries) = std::fs::read_dir("/proc") else { return vec![unavailable("process.cpu_ticks")] };
-    for e in entries.flatten() {
+    for e in entries {
+        let e = match e { Ok(e) => e, Err(_) => { complete_scan = false; continue; } };
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
-        let Some(txt) = read(&format!("/proc/{pid}/stat")) else { continue }; // exited mid-scan: skip
-        let Some(p) = parse_proc_stat(&txt) else { continue };
+        state.proc_path.clear();
+        let _ = write!(state.proc_path, "/proc/{pid}/stat");
+        let Ok(mut f) = std::fs::File::open(&state.proc_path) else { continue }; // exited mid-scan: skip
+        state.stat_buf.clear();
+        if f.read_to_end(&mut state.stat_buf).is_err() { continue; }
+        // Lossy fallback only for invalid UTF-8: comm is arbitrary bytes and
+        // must not hide a process, but the common case allocates nothing.
+        let p = match std::str::from_utf8(&state.stat_buf) {
+            Ok(txt) => parse_proc_stat(txt),
+            Err(_) => parse_proc_stat(&String::from_utf8_lossy(&state.stat_buf)),
+        };
+        let Some(p) = p else { continue };
         let key = (p.pid, p.starttime);
-        seen.insert(key);
+        state.seen.insert(key);
         if let std::collections::hash_map::Entry::Vacant(e) = state.procs.entry(key) {
             if state.snapshotted {
                 let comm: String = p.comm.chars().take(64).collect();
@@ -224,6 +340,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             }
             e.insert(p.comm.clone());
         }
+        if p.state == 'D' { d_state += 1; }
         let cpu = p.utime + p.stime;
         let rss = p.rss_pages.max(0) as f64 * page;
         if proc_changed(&state.proc_last, key, cpu, rss) {
@@ -235,12 +352,20 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
             state.proc_last.insert(key, (cpu, rss));
         }
     }
+    out.push(m("process.d_state", d_state as f64, "count"));
     if !state.snapshotted {
         out.push(ev("process_snapshot", "proc", format!("processes={snapshot_count}")));
         state.snapshotted = true;
     }
-    let exited: Vec<_> = state.procs.keys().filter(|k| !seen.contains(k)).cloned().collect();
+    if !complete_scan {
+        // An entry error may have hidden live processes: skip the exit sweep
+        // this round rather than emitting false process_exit events.
+        return out;
+    }
+    let exited: Vec<_> = state.procs.keys().filter(|k| !state.seen.contains(k)).cloned().collect();
     for k in exited {
+        // A skipped/failed stat read is not proof of exit: re-check the dir.
+        if Path::new(&format!("/proc/{}", k.0)).exists() { continue; }
         state.proc_last.remove(&k);
         let comm = state.procs.remove(&k).unwrap_or_default();
         out.push(ev("process_exit", "proc", format!("pid={} starttime={} comm={}", k.0, k.1, comm.chars().take(64).collect::<String>())));
@@ -264,9 +389,11 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
         if out.is_empty() { vec![unavailable("thermal.temp_celsius")] } else { out }
     } else {
         if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+            let mut seen: HashSet<String> = HashSet::new();
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !name.starts_with("BAT") { continue; }
+                seen.insert(name.clone());
                 if let Some(cap) = read(&format!("/sys/class/power_supply/{name}/capacity")) {
                     if let Ok(v) = cap.trim().parse::<f64>() {
                         out.push(ml("battery.capacity_pct", v, "pct", format!("bat={name}")));
@@ -280,6 +407,9 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
                     }
                 }
             }
+            // Forget removed devices: stale entries would suppress their
+            // re-appearance event and grow the map forever.
+            state.battery_status.retain(|n, _| seen.contains(n));
         }
         if out.is_empty() { vec![unavailable("battery.capacity_pct")] } else { out }
     }
@@ -306,7 +436,8 @@ fn hypr_candidates() -> Vec<PathBuf> {
     }
     out
 }
-fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropped: std::sync::Arc<AtomicU64>) {
+type EventMsg = (String, &'static str, String, Instant);
+fn hypr_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Arc<AtomicU64>) {
     let mut backoff = Duration::from_secs(1);
     while !STOP.load(Ordering::SeqCst) {
         // Try every candidate: a stale socket file refuses instantly, the live instance accepts.
@@ -319,17 +450,20 @@ fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropp
             backoff = (backoff * 2).min(Duration::from_secs(10));
             continue;
         };
-        backoff = Duration::from_secs(1);
         let mut lines = BufReader::new(stream);
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
             buf.clear();
-            match lines.by_ref().take(8192).read_line(&mut buf) {
+            // Bytes, not read_line: window classes/titles are arbitrary bytes
+            // and invalid UTF-8 must not kill the connection.
+            match lines.by_ref().take(8192).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(_) if buf.len() >= 8192 && !buf.ends_with('\n') => break, // oversized/malformed line: drop connection
+                Ok(_) if !buf.ends_with(b"\n") => break, // oversized/malformed line: drop connection
                 Ok(_) => {
-                    if let Some((k, p)) = parse_hypr_line(&buf) {
-                        if tx.try_send((k, p, Instant::now())).is_err() { dropped.fetch_add(1, Ordering::Relaxed); }
+                    backoff = Duration::from_secs(1); // only a working stream resets backoff
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some((k, p)) = parse_hypr_line(&text) {
+                        if tx.try_send((k, "hyprland", p, Instant::now())).is_err() { dropped.fetch_add(1, Ordering::Relaxed); }
                     }
                 }
             }
@@ -339,32 +473,116 @@ fn hypr_thread(tx: std::sync::mpsc::SyncSender<(String, String, Instant)>, dropp
     }
 }
 
+/// Journal follower thread, modeled on the Hyprland reader: one long-lived
+/// `journalctl --follow` child at warning+ priority (stays quiet, captures
+/// OOM-killer/service failures), lines forwarded into the same bounded queue.
+/// Restarted with backoff if it exits or journalctl is unavailable.
+fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Arc<AtomicU64>) {
+    let mut backoff = Duration::from_secs(1);
+    while !STOP.load(Ordering::SeqCst) {
+        let mut cmd = Command::new("journalctl");
+        // --lines=0: no backlog replay on restart (would duplicate events).
+        cmd.args(["--follow", "--lines=0", "--no-pager", "--priority=4", "--output=short-iso"])
+            .stdout(Stdio::piped()).stderr(Stdio::null());
+        // Die with the parent: journalctl --follow blocks on the journal and
+        // would otherwise linger as an orphan after the recorder exits.
+        unsafe { cmd.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+        let spawned = cmd.spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(_) => { std::thread::sleep(backoff); backoff = (backoff * 2).min(Duration::from_secs(10)); continue; }
+        };
+        if let Some(stdout) = child.stdout.take() {
+            let mut lines = BufReader::new(stdout);
+            let mut buf: Vec<u8> = Vec::new();
+            let mut partial = false; // mid-way through a line longer than the cap
+            loop {
+                buf.clear();
+                match lines.by_ref().take(8192).read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let complete = buf.ends_with(b"\n");
+                        if partial || !complete {
+                            partial = !complete;
+                            continue; // drop the whole oversized line, not fragments
+                        }
+                        backoff = Duration::from_secs(1); // only output resets backoff, not a fork
+                        let line = String::from_utf8_lossy(&buf);
+                        let line = line.trim_end();
+                        if !line.is_empty() && tx.try_send(("journal".to_string(), "journal", line.to_string(), Instant::now())).is_err() {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.wait();
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
 // ---------- storage ----------
-fn default_db() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"));
-    base.join("echest").join("echest.db")
+/// None when neither XDG_DATA_HOME nor HOME gives an absolute base: a relative
+/// DB path would silently record into the current directory.
+fn default_db() -> Option<PathBuf> {
+    let base = match std::env::var("XDG_DATA_HOME") {
+        Ok(v) => PathBuf::from(v),
+        Err(_) => PathBuf::from(std::env::var("HOME").ok()?).join(".local/share"),
+    };
+    if base.as_os_str().is_empty() || !base.is_absolute() { return None; }
+    Some(base.join("echest").join("echest.db"))
 }
 fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         let created = !dir.exists();
         std::fs::create_dir_all(dir)?;
         if created {
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("cannot restrict {} to 0700: {e}", dir.display()))?;
+        } else if std::fs::metadata(dir).map(|m| m.permissions().mode() & 0o077 != 0).unwrap_or(false) {
+            // Not ours to chmod, but the user must know incident data is exposed.
+            eprintln!("warning: {} is accessible by other users; chmod 700 it to keep incident data private", dir.display());
         }
     }
     let conn = Connection::open(path)?;
+    // busy_timeout first: the WAL switch and schema DDL below must wait for a
+    // concurrent recorder/prune instead of failing instantly with SQLITE_BUSY.
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     if path.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {} to 0600: {e}", path.display()))?;
     }
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v > 1 { return Err(format!("unsupported schema version {v}").into()); }
-    conn.execute_batch(SCHEMA_V1)?;
+    if v > SCHEMA_VERSION { return Err(format!("unsupported schema version {v}").into()); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "FULL")?; // batch commits ~1s: durability cost negligible (see findings)
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-    if v == 0 { conn.pragma_update(None, "user_version", 1)?; }
+    // WAL + NORMAL: a process crash (SIGKILL, panic) keeps every committed
+    // transaction; only a power loss can drop the last commits. Writes are
+    // batched ~1/s, so FULL's per-commit fsync bought little but cost a lot.
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.execute_batch(SCHEMA_V1)?; // IF NOT EXISTS: also adds new indexes to old DBs
+    // Repair drift instead of trusting user_version alone: an old or partial
+    // DB can exist while user_version is still 0.
+    ensure_column(&conn, "sessions", "dropped_samples", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "inserted_samples", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "metrics_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "sessions", "events_count", "INTEGER NOT NULL DEFAULT 0")?;
+    // One-time backfill for DBs written before the split was persisted: status
+    // reads it instead of counting all history on every call. Matches 0 rows
+    // after the first run.
+    conn.execute("UPDATE sessions SET
+        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+        events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+        WHERE ended_at_unix_ns IS NOT NULL AND metrics_count=0 AND events_count=0 AND inserted_samples>0", [])?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    if v < SCHEMA_VERSION { conn.pragma_update(None, "user_version", SCHEMA_VERSION)?; }
     Ok(conn)
+}
+/// Add a column only if missing (idempotent, transactional migration step).
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let exists: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?1"), params![column], |r| r.get(0))?;
+    if exists == 0 { conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?; }
+    Ok(())
 }
 /// Query commands must not mutate the DB (no DDL/pragmas, no file creation):
 /// a missing DB is an error here, unlike open_db which initializes it.
@@ -375,29 +593,84 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("cannot open database {} read-only ({e}); if this is a WAL copy without its -shm file on read-only media, copy db+wal+shm to a writable directory first", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
     Ok(conn)
 }
-fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) -> rusqlite::Result<usize> {
-    let tx = conn.transaction()?;
-    let wall = now_ns();
+/// 100 rows x 8 columns stays far below SQLITE_MAX_VARIABLE_NUMBER.
+const INSERT_CHUNK: usize = 100;
+fn value_groups(n: usize, cols: usize) -> String {
+    let mut sql = String::with_capacity(n * (cols * 3 + 3));
+    for i in 0..n {
+        if i > 0 { sql.push(','); }
+        sql.push('(');
+        for c in 0..cols {
+            if c > 0 { sql.push(','); }
+            let _ = write!(sql, "?{}", i * cols + c + 1);
+        }
+        sql.push(')');
+    }
+    sql
+}
+fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+    let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Metric { .. }).then_some((*e, r))).collect();
     let mut n = 0;
-    {
-        let mut sm = tx.prepare_cached("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
-        let mut se = tx.prepare_cached("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES(?1,?2,?3,?4,?5,?6)")?;
-        let elapsed = origin.elapsed().as_nanos() as i64;
-        for r in rows {
-            match r {
-                Obs::Metric { metric, value, unit, quality, labels } => {
-                    sm.execute(params![session, elapsed, wall, metric, value, unit, quality, labels])?;
-                    n += 1;
-                }
-                Obs::Event { kind, source, payload } => {
-                    se.execute(params![session, elapsed, wall, kind, source, payload])?;
-                    n += 1;
-                }
+    for chunk in selected.chunks(INSERT_CHUNK) {
+        let mut sql = String::from("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES ");
+        sql.push_str(&value_groups(chunk.len(), 8));
+        let mut st = tx.prepare(&sql)?;
+        // Keep the borrowed metric names alive for the whole batch: &Cow is not
+        // ToSql, but &&str is, and these refs outlive execute().
+        let mut metric_refs: Vec<&str> = Vec::with_capacity(chunk.len());
+        for (_, r) in chunk {
+            if let Obs::Metric { metric, .. } = *r { metric_refs.push(metric.as_ref()); }
+        }
+        let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 8);
+        let mut mi = 0;
+        for (elapsed, r) in chunk {
+            if let Obs::Metric { value, unit, quality, labels, .. } = *r {
+                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(&metric_refs[mi]); mi += 1;
+                vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
             }
         }
+        st.execute(rusqlite::params_from_iter(vals))?;
+        n += chunk.len();
     }
+    Ok(n)
+}
+fn insert_events(tx: &rusqlite::Transaction, session: i64, wall: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+    let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Event { .. }).then_some((*e, r))).collect();
+    let mut n = 0;
+    for chunk in selected.chunks(INSERT_CHUNK) {
+        let mut sql = String::from("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES ");
+        sql.push_str(&value_groups(chunk.len(), 6));
+        let mut st = tx.prepare(&sql)?;
+        let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 6);
+        for (elapsed, r) in chunk {
+            if let Obs::Event { kind, source, payload } = *r {
+                vals.push(&session); vals.push(elapsed); vals.push(&wall);
+                vals.push(kind); vals.push(source); vals.push(payload);
+            }
+        }
+        st.execute(rusqlite::params_from_iter(vals))?;
+        n += chunk.len();
+    }
+    Ok(n)
+}
+fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
+    // Immediate: take the write lock up front under busy_timeout instead of
+    // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let wall = now_ns();
+    let mut n = 0;
+    // A periodic counter checkpoint rides this transaction instead of paying
+    // its own commit + fsync.
+    if let Some((dropped, inserted)) = counters {
+        tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session])?;
+    }
+    n += insert_metrics(&tx, session, wall, rows)?;
+    n += insert_events(&tx, session, wall, rows)?;
     tx.commit()?;
     Ok(n)
 }
@@ -409,27 +682,36 @@ fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn s
 }
 
 // ---------- record ----------
-/// Drain every already-queued Hyprland event without blocking.
-fn drain_events(rx: &Receiver<(String, String, Instant)>) -> Vec<Obs> {
+/// Drain already-queued reader-thread events without blocking. Bounded:
+/// under sustained producer load the channel may never be empty, and an
+/// unbounded drain would starve the write/sleep step.
+fn drain_events(rx: &Receiver<EventMsg>, origin: Instant) -> Vec<(i64, Obs)> {
     let mut out = Vec::new();
-    while let Ok((kind, payload, _)) = rx.try_recv() {
-        out.push(ev(&kind, "hyprland", payload));
+    for _ in 0..1024 {
+        match rx.try_recv() {
+            // Stamp with arrival time, not flush time: buffering must not
+            // collapse samples from different ticks onto one elapsed value.
+            Ok((kind, source, payload, at)) => out.push((at.saturating_duration_since(origin).as_nanos() as i64, ev(&kind, source, payload))),
+            Err(_) => break,
+        }
     }
     out
 }
-struct WriteState { inserted: u64, dropped: u64, retry_at: Instant, backoff: Duration }
+struct WriteState { inserted: u64, dropped: u64, retry_at: Instant, backoff: Duration, pending_counters: Option<(i64, i64)> }
 impl WriteState {
-    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1) } }
+    fn new() -> Self { Self { inserted: 0, dropped: 0, retry_at: Instant::now(), backoff: Duration::from_secs(1), pending_counters: None } }
     /// Persist a batch, or count it dropped. On storage failure (disk full,
     /// I/O error) retries back off 1s→60s instead of failing every tick:
     /// the recorder stays alive and honest, the error is printed per attempt.
-    fn try_insert(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &[Obs]) {
+    fn try_insert(&mut self, conn: &mut Connection, session: i64, rows: &[(i64, Obs)]) {
         let now = Instant::now();
+        let counters = self.pending_counters.take();
         if now < self.retry_at {
             self.dropped += rows.len() as u64;
+            if counters.is_some() { self.pending_counters = counters; } // retry with the next batch
             return;
         }
-        match insert_batch(conn, session, origin, rows) {
+        match insert_batch(conn, session, rows, counters) {
             Ok(n) => {
                 self.inserted += n as u64;
                 self.backoff = Duration::from_secs(1);
@@ -438,11 +720,23 @@ impl WriteState {
             Err(e) => {
                 eprintln!("storage error (rows not persisted, backing off {}s): {e}", self.backoff.as_secs());
                 self.dropped += rows.len() as u64;
+                if counters.is_some() { self.pending_counters = counters; }
                 self.retry_at = now + self.backoff;
                 self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
             }
         }
     }
+}
+/// Rows are buffered and committed at most once per interval: each commit is
+/// a WAL write + fsync, and per-event commits turned an event burst into a
+/// burst of fsyncs on the recorder thread. Events are still drained every
+/// tick, so the bounded queue keeps moving.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+fn flush_pending(writes: &mut WriteState, conn: &mut Connection, session: i64, pending: &mut Vec<(i64, Obs)>, last_flush: &mut Instant) {
+    if pending.is_empty() { return; }
+    writes.try_insert(conn, session, pending);
+    pending.clear();
+    *last_flush = Instant::now();
 }
 fn install_signals() {
     unsafe {
@@ -451,82 +745,209 @@ fn install_signals() {
         libc::signal(libc::SIGHUP, on_signal as *const () as usize); // terminal close = graceful flush, not abrupt kill
     }
 }
-fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>) -> Result<(), Box<dyn std::error::Error>> {
+/// Best-effort planner stats refresh: a failure must never fail the command.
+fn optimize(conn: &Connection) {
+    if let Err(e) = conn.execute_batch("PRAGMA optimize;") {
+        eprintln!("optimize error (continuing): {e}");
+    }
+}
+fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
+        params![now_ns(), dropped as i64, inserted as i64, session])?;
+    // Persist the per-type split once (O(this session)), so `status` stays O(1).
+    // Best effort: the session is already closed, and a disk-full failure here
+    // must not turn a clean shutdown into an error (status falls back to 0).
+    if let Err(e) = conn.execute("UPDATE sessions SET
+        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=?1),
+        events_count=(SELECT COUNT(*) FROM events WHERE session_id=?1) WHERE id=?1", params![session]) {
+        eprintln!("session count update failed (continuing): {e}");
+    }
+    Ok(())
+}
+/// Exclusive non-blocking lock shared by every writer (record, prune).
+/// Held until process exit; the kernel releases it even on SIGKILL.
+/// A crashed/killed recorder leaves its session OPEN. Holding the lock proves
+/// no recorder is running, so close such sessions with their last observed time.
+fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
+    // Last wall time by elapsed_ns, not MAX(wall): idx_m_time/idx_e are
+    // (session_id,elapsed_ns), so this is an index seek per open session
+    // instead of a full scan of every row. The COUNT only runs when the
+    // stored counter is missing (inserted_samples=0).
+    conn.execute("UPDATE sessions SET ended_at_unix_ns=COALESCE(
+        (SELECT wall_unix_ns FROM metrics WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
+        (SELECT wall_unix_ns FROM events WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
+        started_at_unix_ns),
+      inserted_samples=CASE WHEN inserted_samples=0 THEN
+        (SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+        ELSE inserted_samples END,
+      metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+      events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+      WHERE ended_at_unix_ns IS NULL", [])
+}
+fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let mut lock_os = db_path.to_path_buf().into_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(&lock_os);
+    let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_path)
+        .map_err(|e| format!("cannot open lock file {}: {e}", lock_path.display()))?;
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot restrict {} to 0600: {e}", lock_path.display()))?;
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!("another recorder is running for {}; try 'echest watch', 'echest status', or stop the service", db_path.display()).into());
+    }
+    Ok(lock_file)
+}
+fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>, rotate_after: Duration, max_db_bytes: u64) -> Result<(), Box<dyn std::error::Error>> {
     install_signals();
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); } // let writes fail as errors (backoff below), don't die silently
+    if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(dir)?; }
+    let _lock = acquire_db_lock(&db_path)?; // before open_db: a second recorder must not touch the DB first
     let mut conn = open_db(&db_path)?;
-    let mut lock_os = db_path.clone().into_os_string();
-    lock_os.push(".lock");
-    let lock_file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&lock_os)
-        .map_err(|e| format!("cannot open lock file {}: {e}", Path::new(&lock_os).display()))?;
-    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("another recorder is already running for {}", db_path.display()).into());
+    match reconcile_open_sessions(&conn) {
+        Ok(n) if n > 0 => println!("recovered {n} interrupted session(s) from a previous run"),
+        Ok(_) => {}
+        Err(e) => eprintln!("could not reconcile previous sessions (continuing): {e}"),
     }
-    let _lock = lock_file; // held till return; flock releases on process exit incl. SIGKILL
     if let Some(keep) = keep_sessions {
         let pruned = prune_sessions(&mut conn, keep)?;
         if pruned > 0 { println!("retention: pruned {pruned} old sessions (keep={keep})"); }
     }
-    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,1)", params![now_ns()])?;
-    let session = conn.last_insert_rowid();
-    let origin = Instant::now();
-    let (tx, rx) = sync_channel::<(String, String, Instant)>(1024);
+    let pruned_size = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
+    if pruned_size > 0 { println!("retention: pruned {pruned_size} old sessions over size cap"); }
+    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
+    let mut session = conn.last_insert_rowid();
+    let mut origin = Instant::now();
+    let (tx, rx) = sync_channel::<EventMsg>(1024);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
-    let hypr = std::thread::spawn({ let d = dropped.clone(); move || hypr_thread(tx, d) });
-    let _ = hypr; // process exit / duration end terminates it; STOP only checked on reconnect
+    let _hypr = std::thread::spawn({ let d = dropped.clone(); let tx = tx.clone(); move || hypr_thread(tx, d) });
+    let _journal = std::thread::spawn({ let d = dropped.clone(); move || journal_thread(tx, d) });
+    // Reader threads are never joined: process exit / duration end terminates
+    // them; STOP is only checked on reconnect.
 
     // Spec intervals (PROJECT_SPEC.md), deadlines reset without catch-up bursts.
     let mut sched: Vec<(&str, Duration, Instant)> = [
         ("cpu", 1), ("mem", 2), ("disk", 1), ("net", 2), ("proc", 2), ("thermal", 5), ("battery", 10),
+        ("psi", 1), ("loadavg", 2), ("vmstat", 2),
     ].iter().map(|(k, s)| (*k, Duration::from_secs(*s), Instant::now())).collect();
     let mut state = CollectState::default();
     let mut writes = WriteState::new();
     let mut dropped_seen: u64 = 0;
+    let mut dropped_baseline: u64 = 0; // reader drops already attributed to earlier (rotated) sessions
+    let mut last_checkpoint = Instant::now();
+    let mut pending: Vec<(i64, Obs)> = Vec::new();
+    let mut last_flush = Instant::now();
+    let mut retention_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let deadline = seconds.map(|s| origin + Duration::from_secs(s));
-    println!("recording session={session} db={} (Ctrl-C to stop)", db_path.display());
+    println!("recording session={session} db={} (Ctrl-C to stop; echest --help for commands)", db_path.display());
 
     while !STOP.load(Ordering::SeqCst) {
         if deadline.is_some_and(|d| Instant::now() >= d) { break; }
-        // drain hyprland events (bounded queue: overflow counted, never silent)
-        let mut rows: Vec<Obs> = drain_events(&rx);
+        // Rotate sessions so one everlasting session cannot grow the DB without
+        // bound: flush+close this session, prune by count and by size, reopen.
+        if origin.elapsed() >= rotate_after {
+            let now_elapsed = origin.elapsed().as_nanos() as i64;
+            let mut tail: Vec<(i64, Obs)> = std::mem::take(&mut pending);
+            tail.extend(drain_events(&rx, origin));
+            let d = dropped.load(Ordering::Relaxed);
+            if d > dropped_seen {
+                tail.push((now_elapsed, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
+                dropped_seen = d;
+            }
+            tail.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
+            tail.push((now_elapsed, ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs()))));
+            writes.try_insert(&mut conn, session, &tail);
+            // A failed close (e.g. disk full) must not kill the recorder:
+            // log it and rotate anyway; the row stays OPEN, which is honest.
+            if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
+                eprintln!("session close error (continuing): {e}");
+            }
+            conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
+            session = conn.last_insert_rowid();
+            origin = Instant::now();
+            state = CollectState::default();
+            writes = WriteState::new();
+            dropped_baseline = d;
+            last_checkpoint = Instant::now();
+            last_flush = Instant::now();
+            // Retention (VACUUM!) must not stall collection. It runs on its own
+            // connection/thread; the new session is already inserted, and the
+            // active session is the newest, so +1 keeps it plus `keep` old ones.
+            retention_threads.push(spawn_retention(db_path.clone(), keep_sessions.map(|k| k + 1), max_db_bytes));
+            println!("session rotated: recording session={session}");
+            continue;
+        }
+        // Checkpoint live counters so `status` (and a later SIGKILL) never
+        // reports a running session as inserted=0/dropped=0 for hours.
+        if last_checkpoint.elapsed() >= Duration::from_secs(60) {
+            let session_dropped = (dropped.load(Ordering::Relaxed) - dropped_baseline) + writes.dropped;
+            // Applied by the next insert_batch transaction: no extra commit.
+            writes.pending_counters = Some((session_dropped as i64, writes.inserted as i64));
+            last_checkpoint = Instant::now();
+        }
+        // drain reader events (bounded queue: overflow counted, never silent)
+        let mut rows: Vec<(i64, Obs)> = drain_events(&rx, origin);
         let d = dropped.load(Ordering::Relaxed);
         if d > dropped_seen {
-            rows.push(ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen)));
+            rows.push((origin.elapsed().as_nanos() as i64, ev("queue_overflow", "core", format!("dropped_events={}", d - dropped_seen))));
             dropped_seen = d;
         }
-        rows.extend(collect_if_due(&mut sched, &mut state));
-        if !rows.is_empty() {
-            writes.try_insert(&mut conn, session, origin, &rows);
-        }
+        let collected = collect_if_due(&mut sched, &mut state);
+        let el = origin.elapsed().as_nanos() as i64;
+        rows.extend(collected.into_iter().map(|o| (el, o)));
+        pending.extend(rows);
         // sleep till next collector deadline; hyprland arrival wakes instantly
         let next_due = sched.iter().map(|(_, _, n)| *n).min().unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
-        match rx.recv_timeout(tick_timeout(next_due)) {
-            Ok((kind, payload, _)) => {
-                let mut rows = vec![ev(&kind, "hyprland", payload)];
-                // Batch whatever else is already queued: one fsync per burst, not per event.
-                rows.extend(drain_events(&rx));
-                rows.extend(collect_if_due(&mut sched, &mut state));
-                writes.try_insert(&mut conn, session, origin, &rows);
+        let wait = tick_timeout(next_due);
+        match rx.recv_timeout(wait) {
+            Ok((kind, source, payload, at)) => {
+                pending.push((at.saturating_duration_since(origin).as_nanos() as i64, ev(&kind, source, payload)));
+                // Drain whatever else is queued into the same buffer: the
+                // commit is shared by the whole burst, not paid per event.
+                pending.extend(drain_events(&rx, origin));
             }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            // Reader threads are gone: wait out the tick instead of spinning
+            // recv() on a disconnected channel at 100% CPU.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+        }
+        let collected = collect_if_due(&mut sched, &mut state);
+        let el = origin.elapsed().as_nanos() as i64;
+        pending.extend(collected.into_iter().map(|o| (el, o)));
+        if last_flush.elapsed() >= FLUSH_INTERVAL {
+            flush_pending(&mut writes, &mut conn, session, &mut pending, &mut last_flush);
         }
     }
-    // Drain whatever the reader thread already queued so shutdown loss stays counted, not silent.
-    let mut tail: Vec<Obs> = drain_events(&rx);
-    tail.extend(collect_if_due(&mut sched, &mut state));
+    // Settle: a reader thread may complete a send just after the first drain.
+    let mut tail: Vec<(i64, Obs)> = std::mem::take(&mut pending);
+    tail.extend(drain_events(&rx, origin));
+    std::thread::sleep(Duration::from_millis(20));
+    tail.extend(drain_events(&rx, origin));
+    let collected = collect_if_due(&mut sched, &mut state);
+    let el = origin.elapsed().as_nanos() as i64;
+    tail.extend(collected.into_iter().map(|o| (el, o)));
+    writes.try_insert(&mut conn, session, &tail);
     let total_dropped = dropped.load(Ordering::Relaxed);
-    let expected = writes.inserted + tail.len() as u64 + 1; // +1 for the recorder_stopped event itself
-    tail.push(ev("recorder_stopped", "core", format!("inserted={expected} dropped_events={total_dropped} storage_dropped={}", writes.dropped)));
-    writes.try_insert(&mut conn, session, origin, &tail);
+    let session_dropped = total_dropped - dropped_baseline;
+    // Built after the tail insert, so it reports what actually landed.
+    let stopped = ev("recorder_stopped", "core", format!("inserted={} dropped_events={session_dropped} storage_dropped={}", writes.inserted, writes.dropped));
+    writes.try_insert(&mut conn, session, &[(origin.elapsed().as_nanos() as i64, stopped)]);
     let inserted = writes.inserted;
-    let all_dropped = total_dropped + writes.dropped;
-    conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
-        params![now_ns(), all_dropped as i64, inserted as i64, session])?;
-    println!("stopped session={session} inserted={inserted} dropped_events={total_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
+    let all_dropped = session_dropped + writes.dropped;
+    let close = finish_session(&conn, session, all_dropped, inserted);
+    // Let rotation retention finish before the process exits; it may still be
+    // pruning in the background, and errors there are already non-fatal.
+    for h in retention_threads {
+        if h.join().is_err() { eprintln!("retention worker panicked (continuing)"); }
+    }
+    if close.is_ok() { optimize(&conn); }
+    println!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
+    close?; // systemd/scripts must see a failed close, after the honest summary
     Ok(())
 }
 /// Sleep until the next collector is due (clamped), instead of a flat 100ms
 /// tick: idle wakeups drop from 10/s to at most ~1/s, Hyprland still wakes instantly.
+/// The 1s ceiling stays because a signal only sets STOP; the channel wait cannot
+/// be woken by it (no self-pipe), so this bounds shutdown latency to ~1s.
 fn tick_timeout(next: Instant) -> Duration {
     next.duration_since(Instant::now()).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
@@ -552,9 +973,26 @@ fn json_escape(s: &str) -> String {
     }
     o
 }
-fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// JSON number or null: SQLite can store +inf/NaN, which would be invalid JSON.
+fn json_num(v: Option<f64>) -> String {
+    match v { Some(x) if x.is_finite() => format!("{x}"), _ => "null".into() }
+}
+fn cmd_status(path: &Path, json: bool, full_integrity: bool) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db_readonly(path)?;
-    let integ: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    // Integrity scans read every page (full) or most of it (quick): a routine
+    // status probe must not pay that on a large DB. Only --integrity runs one.
+    let integ: String = if full_integrity {
+        // The pragma yields one row per problem: keep them all, not just the first.
+        let mut st = conn.prepare("PRAGMA integrity_check")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut all = Vec::new();
+        for r in rows { all.push(r?); }
+        all.join("; ")
+    } else {
+        "skipped".to_string()
+    };
+    let corrupt = full_integrity && integ != "ok";
+    let integ_mode = if full_integrity { "full" } else { "skipped" };
     type SessionRow = (i64, i64, Option<i64>, i64, i64, i64, i64); // id,start,end,dropped,inserted,metrics,events
     let mut sessions: Vec<SessionRow> = Vec::new();
     let counts = |sql: &str| -> Result<HashMap<i64, i64>, Box<dyn std::error::Error>> {
@@ -564,14 +1002,24 @@ fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>>
         for r in rows { let (id, n) = r?; map.insert(id, n); }
         Ok(map)
     };
-    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics GROUP BY session_id")?;
-    let ecounts = counts("SELECT session_id,COUNT(*) FROM events GROUP BY session_id")?;
+    // Closed sessions store their per-type counts (written at close); only
+    // the OPEN session's counters can lag, so only it needs a real COUNT.
+    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
+    let ecounts = counts("SELECT session_id,COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     {
-        let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples FROM sessions ORDER BY id")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?;
+        let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples,metrics_count,events_count FROM sessions ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?)))?;
         for r in rows {
-            let (id, started, ended, dropped, inserted) = r?;
-            sessions.push((id, started, ended, dropped, inserted, mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0)));
+            let (id, started, ended, dropped, inserted, stored_m, stored_e) = r?;
+            let (mc, ec) = if ended.is_none() {
+                (mcounts.get(&id).copied().unwrap_or(0), ecounts.get(&id).copied().unwrap_or(0))
+            } else {
+                (stored_m, stored_e)
+            };
+            // An OPEN session's stored counters lag until the next checkpoint;
+            // show the actual row count so live health is never reported as 0.
+            let shown_inserted = if ended.is_none() { mc + ec } else { inserted };
+            sessions.push((id, started, ended, dropped, shown_inserted, mc, ec));
         }
     }
     if json {
@@ -579,7 +1027,7 @@ fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>>
             format!("{{\"id\":{id},\"started_at_unix_ns\":{started},\"ended_at_unix_ns\":{},\"metrics\":{n},\"events\":{e},\"inserted_samples\":{inserted},\"dropped_events\":{dropped}}}",
                 ended.map(|v| v.to_string()).unwrap_or_else(|| "null".into()))
         }).collect();
-        println!("{{\"db\":\"{}\",\"integrity_check\":\"{}\",\"sessions\":[{}]}}", json_escape(&path.display().to_string()), json_escape(&integ), items.join(","));
+        println!("{{\"db\":\"{}\",\"integrity_check\":\"{}\",\"integrity_mode\":\"{integ_mode}\",\"sessions\":[{}]}}", json_escape(&path.display().to_string()), json_escape(&integ), items.join(","));
     } else {
         println!("db={} integrity_check={integ}", path.display());
         for (id, started, ended, dropped, inserted, n, e) in &sessions {
@@ -587,6 +1035,9 @@ fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>>
                 fmt_time(*started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted".into()));
         }
     }
+    // Corruption must be loud: a health check that prints problems but
+    // exits 0 is how a broken recorder stays unnoticed.
+    if corrupt { return Err(format!("integrity check failed: {integ}").into()); }
     Ok(())
 }
 #[derive(Default)]
@@ -594,11 +1045,13 @@ struct TimelineRow {
     elapsed: i64, wall: i64, is_metric: bool, name: String,
     value: Option<f64>, quality: String, labels: String, source: String, payload: String,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Option<String>, kind: Option<String> }
 fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
     use rusqlite::types::Value;
     let mut out = Vec::new();
+    // Saturating: `limit as i64 + 1` wraps to 0 (empty output) for extreme limits.
+    let fetch = i64::try_from(limit).unwrap_or(i64::MAX - 1) + 1;
     // Filters are applied in SQL before LIMIT, so --limit counts matching rows only.
     // A metric filter empties events and vice versa (AND semantics across types).
     // --kind metric|event are type filters, not event-kind names.
@@ -614,7 +1067,7 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     if !want_metric || kind_match.is_some() { msql += " AND 1=0"; }
     if let Some(m) = &f.metric { msql += &format!(" AND metric=?{}", mvals.len() + 1); mvals.push(m.clone().into()); }
     msql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", mvals.len() + 1);
-    mvals.push((limit as i64).into());
+    mvals.push(fetch.into()); // +1 row detects truncation in cmd_timeline
     let mut st = conn.prepare(&msql)?;
     let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
     for r in rows {
@@ -628,14 +1081,16 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
     if !want_event || f.metric.is_some() { esql += " AND 1=0"; }
     if let Some(k) = kind_match { esql += &format!(" AND kind=?{}", evals.len() + 1); evals.push(k.to_string().into()); }
     esql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", evals.len() + 1);
-    evals.push((limit as i64).into());
+    evals.push(fetch.into());
     let mut st = conn.prepare(&esql)?;
     let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
     for r in rows {
         let (el, wall, kind, src, payload) = r?;
         out.push(TimelineRow { elapsed: el, wall, is_metric: false, name: kind, source: src, payload, ..Default::default() });
     }
-    out.sort_by_key(|r| r.elapsed);
+    // Total order: ties on elapsed_ns must not depend on SQLite row order,
+    // or --limit would cut them arbitrarily.
+    out.sort_by(|a, b| a.elapsed.cmp(&b.elapsed).then(a.wall.cmp(&b.wall)).then(b.is_metric.cmp(&a.is_metric)).then(a.name.cmp(&b.name)));
     Ok(out)
 }
 fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
@@ -646,11 +1101,14 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
         return Ok(());
     }
     let rows = load_timeline(&conn, session, limit, filter)?;
+    if rows.len() > limit {
+        eprintln!("note: timeline truncated at {limit} rows; raise --limit to see more");
+    }
     if json {
         // Machine-readable output (Phase 6): timeline only; `report` stays human-readable prose.
         let items: Vec<String> = rows.iter().take(limit).map(|r| {
             if r.is_metric {
-                let v = r.value.map(|x| format!("{x}")).unwrap_or_else(|| "null".into());
+                let v = json_num(r.value);
                 format!("{{\"elapsed_ns\":{},\"wall_unix_ns\":{},\"type\":\"metric\",\"metric\":\"{}\",\"value\":{v},\"quality\":\"{}\",\"labels\":\"{}\"}}",
                     r.elapsed, r.wall, json_escape(&r.name), json_escape(&r.quality), json_escape(&r.labels))
             } else {
@@ -689,7 +1147,9 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     // Streamed straight from the cursor: a weeks-old session must not need
     // a whole-session Vec in memory just to print a report.
     let by_t = {
-        let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
+        // GLOB (not LIKE) uses idx_m's metric range; cpu_totals keys by elapsed,
+        // so SQL ORDER BY would only add a sort.
+        let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric GLOB 'cpu.*_ticks' AND value IS NOT NULL")?;
         let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
         cpu_totals(rows)?
     };
@@ -699,15 +1159,30 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
         if dt > 0.0 {
-            let busy = (dt - di) / dt * 100.0;
+            // iowait may decrease (proc(5)) and counters can reset: clamp.
+            let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
             sum += busy; cnt += 1; maxbusy = maxbusy.max(busy);
             if busy > 50.0 { println!("FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
         }
     }
     if cnt > 0 { println!("cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
     // Memory low-water mark, with when it happened.
-    if let Ok((mn, tot, at)) = conn.query_row("SELECT (SELECT MIN(value) FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes'),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns LIMIT 1),(SELECT elapsed_ns FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY value ASC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))) {
-        if let (Some(mn), true) = (mn, tot > 0.0) {
+    // Latest non-null total (not the first sample): hotplug changes it, and a
+    // missing total must not silently suppress the whole memory section.
+    let total: Option<f64> = conn.query_row("SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1", params![session], |r| r.get(0)).optional()?;
+    // One streamed pass finds the low-water mark and when it happened; the old
+    // MIN(value) plus ORDER BY value ASC LIMIT 1 scanned the same rows twice.
+    let mut low: Option<(f64, i64)> = None;
+    {
+        let mut st = conn.prepare("SELECT elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL")?;
+        let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
+        for r in rows {
+            let (at, v) = r?;
+            if low.is_none_or(|(mn, _)| v < mn) { low = Some((v, at)); }
+        }
+    }
+    if let (Some((mn, at)), Some(tot)) = (low, total) {
+        if tot > 0.0 {
             println!("\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
             if mn / tot < 0.10 { println!("FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
         }
@@ -715,7 +1190,9 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
     {
         let (peaks, disk_flags) = {
-            let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY labels,metric,elapsed_ns")?;
+            // idx_m order (metric, elapsed); labels are not needed for the sort
+            // and forced a temp b-tree.
+            let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY metric,elapsed_ns")?;
             let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
             peak_rates(rows)?
         };
@@ -730,17 +1207,26 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
         }
     }
     // Top processes by cpu_ticks delta (pid+starttime identity).
+    // Identity is pid+starttime (never comm: a rename/exec must not split the process).
     let mut first: HashMap<String, f64> = Default::default();
-    let mut last: HashMap<String, f64> = Default::default();
-    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' ORDER BY elapsed_ns")?;
+    let mut last: HashMap<String, (f64, String)> = Default::default();
+    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
-    for r in rows { let (l, v) = r?; first.entry(l.clone()).or_insert(v); last.insert(l, v); }
+    for r in rows {
+        let (l, v) = r?;
+        let key = match (label_value(&l, "pid"), label_value(&l, "starttime")) {
+            (Some(p), Some(s)) => format!("pid={p} starttime={s}"),
+            _ => l.clone(),
+        };
+        let comm = label_value(&l, "comm").unwrap_or("?").to_string();
+        first.entry(key.clone()).or_insert(v);
+        last.insert(key, (v, comm));
+    }
     drop(st);
-    let mut deltas: Vec<_> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
-    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    println!("\n## Top processes by CPU ticks delta (labels=pid,starttime,comm)");
-    for (d, k) in deltas.iter().take(10) {
-        let comm = label_value(k, "comm").unwrap_or("?");
+    let mut deltas: Vec<_> = last.iter().map(|(k, (v, c))| (v - first.get(k).copied().unwrap_or(*v), k, c)).filter(|(d, _, _)| *d > 0.0).collect();
+    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    println!("\n## Top processes by CPU ticks delta (identity=pid+starttime)");
+    for (d, k, comm) in deltas.iter().take(10) {
         println!("{comm} [{k}]: +{d:.0} ticks");
     }
     println!("\n## Events");
@@ -748,6 +1234,82 @@ fn cmd_report(path: &Path, session: Option<i64>) -> Result<(), Box<dyn std::erro
     let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
     for r in rows { let (w, k, p) = r?; println!("{} EVENT {k} {p}", fmt_time(w)); }
     println!("\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- process.* rows emit only on change; absence means unchanged, not unavailable.\n- process_snapshot at session start stands in for pre-existing processes (no per-process start events).\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
+    Ok(())
+}
+/// Counter value nearest to `at` (not after it when `before`, else not before).
+fn counter_at(conn: &Connection, session: i64, metric: &str, at: i64, before: bool) -> Option<f64> {
+    let (op, ord) = if before { ("<=", "DESC") } else { (">=", "ASC") };
+    conn.query_row(
+        &format!("SELECT value FROM metrics WHERE session_id=?1 AND metric=?2 AND elapsed_ns{op}?3 AND value IS NOT NULL ORDER BY elapsed_ns {ord} LIMIT 1"),
+        params![session, metric, at], |r| r.get(0)).optional().ok().flatten()
+}
+/// Delta of a cumulative counter across [from, to]: the increase that happened
+/// during a stall is still readable afterwards, even though nothing sampled it.
+fn counter_delta(conn: &Connection, session: i64, metric: &str, from: i64, to: i64) -> Option<f64> {
+    let a = counter_at(conn, session, metric, from, true)?;
+    let b = counter_at(conn, session, metric, to, false)?;
+    if b >= a { Some(b - a) } else { None }
+}
+fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Option<f64> {
+    let (mut total, mut idle) = (0.0, 0.0);
+    for name in CPU_METRICS {
+        if name == "cpu.guest_ticks" || name == "cpu.guest_nice_ticks" { continue; } // already inside user/nice
+        if let Some(d) = counter_delta(conn, session, name, from, to) {
+            total += d;
+            if name == "cpu.idle_ticks" || name == "cpu.iowait_ticks" { idle += d; }
+        }
+    }
+    (total > 0.0).then(|| ((total - idle) / total * 100.0).clamp(0.0, 100.0))
+}
+/// Reconstruct stalls from sample gaps: a gap means the recorder itself was
+/// starved, and cumulative counters read after it quantify what happened.
+fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = open_db_readonly(path)?;
+    let session = latest_session(&conn, session)?;
+    if session == 0 { println!("no sessions"); return Ok(()); }
+    // +0.5s tolerance: the 1s collector has scheduling jitter and a nominal
+    // 1s interval must not be reported as a stall.
+    let gap_ns = gap_seconds.max(1) * 1_000_000_000 + 500_000_000;
+    // cpu.idle_ticks is collected every second: the reference heartbeat.
+    let times: Vec<(i64, i64)> = {
+        let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns FROM metrics WHERE session_id=?1 AND metric='cpu.idle_ticks' ORDER BY elapsed_ns")?;
+        let rows = st.query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let gaps: Vec<((i64, i64), (i64, i64))> = times.windows(2)
+        .filter(|w| w[1].0 - w[0].0 > gap_ns)
+        .map(|w| (w[0], w[1])).collect();
+    if gaps.is_empty() {
+        println!("no stalls found in session {session} (no sample gap > {gap_seconds}s)");
+        return Ok(());
+    }
+    println!("# Echest stalls\nsession={session}\ngap threshold={gap_seconds}s\nstalls={}", gaps.len());
+    for (i, ((from_el, from_wall), (to_el, _))) in gaps.iter().enumerate() {
+        let dur = (*to_el - *from_el) as f64 / 1e9;
+        println!("\n## stall {} at {} (+{:.1}s), lasted {:.1}s", i + 1, fmt_time(*from_wall), *from_el as f64 / 1e9, dur);
+        let mut suspects: Vec<String> = Vec::new();
+        for (label, metric) in [("memory full", "psi.memory.full.total_us"), ("io full", "psi.io.full.total_us"), ("cpu some", "psi.cpu.some.total_us")] {
+            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
+                let secs = d / 1e6;
+                println!("  psi {label}: {secs:.1}s stalled");
+                if secs > dur * 0.5 { suspects.push(format!("{label} pressure")); }
+            }
+        }
+        if let Some(busy) = cpu_busy_in(&conn, session, *from_el, *to_el) {
+            println!("  cpu busy: {busy:.0}%");
+            if busy > 80.0 { suspects.push("cpu saturation".into()); }
+        }
+        for (label, metric) in [("swap in", "vm.swap_in_pages"), ("swap out", "vm.swap_out_pages"), ("major faults", "vm.major_faults"), ("oom kills", "vm.oom_kill")] {
+            if let Some(d) = counter_delta(&conn, session, metric, *from_el, *to_el) {
+                if d > 0.0 { println!("  {label}: +{d:.0}"); }
+                if d > 0.0 && (metric.starts_with("vm.swap")) { suspects.push("swap thrash".into()); }
+                if d > 0.0 && metric == "vm.oom_kill" { suspects.push("OOM killer".into()); }
+            }
+        }
+        suspects.dedup();
+        println!("  likely: {}", if suspects.is_empty() { "no pressure signal; could be suspend/resume or a scheduler stall".to_string() } else { suspects.join(", ") });
+    }
+    println!("\n## Limitations\n- A gap also happens on suspend/resume: check the wall-clock span.\n- Counters are cumulative: the deltas cover the whole gap, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
     Ok(())
 }
 /// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
@@ -768,11 +1330,15 @@ fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusq
         if let Some((pel, pv)) = last.get(&key) {
             let dt = (el - pel) as f64 / 1e9;
             let dv = v - pv;
-            if dt > 0.0 && dv >= 0.0 {
+            // Gaps (suspend, dropped batch) average a spike down: skip long
+            // intervals instead of reporting a misleadingly low rate.
+            if dt > 0.0 && dt <= 10.0 && dv >= 0.0 {
                 let rate = dv / dt;
-                if rate > 100e6 { flags.push((key.clone(), rate, el)); }
-                let e = peaks.entry(key.clone()).or_insert((0.0, el));
-                if rate > e.0 { *e = (rate, el); }
+                if rate > 100e6 && flags.len() < 100 { flags.push((key.clone(), rate, el)); } // bounded
+                if rate > 0.0 {
+                    let e = peaks.entry(key.clone()).or_insert((rate, el));
+                    if rate > e.0 { *e = (rate, el); }
+                }
             }
         }
         last.insert(key, (el, v));
@@ -797,8 +1363,9 @@ fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Er
 fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     install_signals();
     let conn = open_db_readonly(path)?;
+    let mut first = true;
     while !STOP.load(Ordering::SeqCst) {
-        let mut out = format!("\x1b[2J\x1b[HEchest watch — {} (Ctrl-C to exit)\n", fmt_time(now_ns()));
+        let mut out = format!("\x1b[HEchest watch — {} (Ctrl-C to exit)\n", fmt_time(now_ns()));
         let session = latest_session(&conn, None)?;
         if session == 0 {
             out += "no sessions recorded yet\n";
@@ -807,7 +1374,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // CPU: last ~20 aggregate samples, busy% of final interval.
             let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
             {
-                let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 200")?;
+                let mut st = conn.prepare_cached("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 200")?;
                 let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
                 for r in rows { cpu_rows.push(r?); }
             }
@@ -818,7 +1385,8 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let (dt, di) = (pts[pts.len() - 1].1 .0 - pts[pts.len() - 2].1 .0, pts[pts.len() - 1].1 .1 - pts[pts.len() - 2].1 .1);
                 if dt > 0.0 { out += &format!("cpu busy (last interval) {:.1}%\n", (dt - di) / dt * 100.0); }
             }
-            if let Ok((avail, total)) = conn.query_row("SELECT (SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns DESC LIMIT 1)", params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?))) {
+            let mut mem_st = conn.prepare_cached("SELECT (SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns DESC LIMIT 1)")?;
+            if let Ok((avail, total)) = mem_st.query_row(params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?))) {
                 if let (Some(a), Some(t)) = (avail, total) {
                     if t > 0.0 { out += &format!("memory available {:.1}%\n", a / t * 100.0); }
                 }
@@ -826,7 +1394,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // Disk: peaks over just the recent window.
             let mut drows: Vec<(String, String, i64, f64)> = Vec::new();
             {
-                let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 400")?;
+                let mut st = conn.prepare_cached("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 400")?;
                 let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
                 for r in rows { drows.push(r?); }
             }
@@ -838,7 +1406,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // Latest events.
             let mut evs: Vec<(i64, String, String)> = Vec::new();
             {
-                let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns DESC LIMIT 8")?;
+                let mut st = conn.prepare_cached("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns DESC LIMIT 8")?;
                 let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
                 for r in rows { evs.push(r?); }
             }
@@ -846,7 +1414,13 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             out += "latest events:\n";
             for (w, k, p) in &evs { out += &format!("  {} {k} {p}\n", fmt_time(*w)); }
         }
-        print!("{out}");
+        // Repaint in place (home + overwrite each line): the old full clear
+        // every 2s flickered and destroyed scrollback/copyability.
+        if first { print!("\x1b[2J"); first = false; }
+        for line in out.lines() {
+            println!("{line}\x1b[K");
+        }
+        print!("\x1b[J");
         use std::io::Write;
         let _ = std::io::stdout().flush();
         for _ in 0..10 {
@@ -871,15 +1445,80 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     }
     tx.commit()?;
     if !drop_ids.is_empty() {
-        let _ = conn.execute_batch("VACUUM;"); // best effort: release freed pages to the OS
+        if let Err(e) = conn.execute_batch("VACUUM;") { eprintln!("retention: VACUUM failed (space not reclaimed): {e}"); }
+        optimize(conn);
     }
     Ok(drop_ids.len())
+}
+/// Delete oldest sessions until db+wal fits `max_bytes`. Never deletes the
+/// last remaining session (a recorder with zero sessions has nothing to show).
+/// Deletes are batched and reclaimed once: a VACUUM per deleted session made
+/// pruning O(sessions) full DB rewrites. The post-VACUUM size is estimated
+/// from the freelist so we stop at the cap instead of deleting to the last
+/// session; a failed reclaim is an error, never silent success.
+fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = PathBuf::from(wal_os);
+    let file_size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let total_size = || file_size(db_path) + file_size(&wal);
+    let mut pruned = 0;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    loop {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        if count <= 1 || total_size() <= max_bytes { break; }
+        let oldest: i64 = conn.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM metrics WHERE session_id=?1", params![oldest])?;
+        tx.execute("DELETE FROM events WHERE session_id=?1", params![oldest])?;
+        tx.execute("DELETE FROM sessions WHERE id=?1", params![oldest])?;
+        tx.commit()?;
+        pruned += 1;
+        // Estimate the post-VACUUM size: live pages + WAL. This is what stops
+        // the loop before it deletes every session just because the file has
+        // not shrunk yet.
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let estimate = (page_count - free).max(0) * page_size + file_size(&wal) as i64;
+        if estimate <= max_bytes as i64 { break; }
+    }
+    if pruned > 0 {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        conn.execute_batch("VACUUM;")?; // propagate: a failed reclaim must not look like success
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        optimize(conn);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        if count > 1 && total_size() > max_bytes {
+            return Err(format!("retention: still over size cap after VACUUM ({} > {max_bytes} bytes, {count} sessions)", total_size()).into());
+        }
+    }
+    Ok(pruned)
+}
+/// Rotation retention on a short-lived thread with its own connection: the
+/// recorder keeps draining events while VACUUM runs. Errors are non-fatal.
+fn spawn_retention(db_path: PathBuf, keep_sessions: Option<i64>, max_db_bytes: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let mut conn = open_db(&db_path)?;
+            if let Some(keep) = keep_sessions {
+                let n = prune_sessions(&mut conn, keep)?;
+                if n > 0 { println!("retention: pruned {n} old sessions (keep={})", keep.saturating_sub(1)); }
+            }
+            let n = prune_to_size(&mut conn, &db_path, max_db_bytes)?;
+            if n > 0 { println!("retention: pruned {n} old sessions over size cap"); }
+            Ok(())
+        })();
+        if let Err(e) = res { eprintln!("retention error (continuing): {e}"); }
+    })
 }
 fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
     labels.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix))
 }
 fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
+    // Same lock as record: pruning must never delete the session being recorded.
+    let _lock = acquire_db_lock(path)?;
     let mut conn = open_db(path)?;
     let total: i64 = conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let pruned = prune_sessions(&mut conn, keep)?;
@@ -887,16 +1526,104 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Percent-encode a path into a SQLite URI (`file:...?mode=ro`). Only
+/// unreserved characters and '/' stay literal; everything else (space, '?',
+/// '#', '%', non-ASCII bytes) is escaped so a path can never inject options.
+fn sqlite_uri(path: &Path, mode: &str) -> Option<String> {
+    let s = path.to_str()?;
+    let mut u = String::from("file:");
+    for b in s.bytes() {
+        match b {
+            b'/' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => u.push(b as char),
+            _ => u.push_str(&format!("%{b:02X}")),
+        }
+    }
+    u.push_str("?mode=");
+    u.push_str(mode);
+    Some(u)
+}
+fn cleanup_tmp(tmp: &Path, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let _ = std::fs::remove_file(tmp);
+    for suffix in ["-wal", "-shm"] {
+        let mut p = tmp.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(p));
+    }
+    e
+}
+/// Export one session as a standalone single-file DB (no WAL sidecars to
+/// copy): create the schema in a temp DB, ATTACH it, INSERT..SELECT the
+/// wanted session's rows, detach, leave rollback-journal mode, rename.
+/// Copying the whole DB twice (VACUUM INTO + VACUUM) scaled with the source,
+/// not with the exported session.
+fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let src = open_db_readonly(path)?;
+    let session = latest_session(&src, want)?;
+    if session == 0 { return Err("no sessions to export".into()); }
+    let exists: i64 = src.query_row("SELECT COUNT(*) FROM sessions WHERE id=?1", params![session], |r| r.get(0))?;
+    if exists == 0 { return Err(format!("session {session} not found").into()); }
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("echest-session-{session}.db")));
+    if out.exists() { return Err(format!("output already exists: {}", out.display()).into()); }
+    // Build beside the destination so the final rename is atomic: a mid-way
+    // failure must never leave a plausible-looking full copy at `out`.
+    let mut tmp_os = out.clone().into_os_string();
+    tmp_os.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        // Output connection is writable; the source is attached read-only via
+        // a URI so copying rows can never touch the live database.
+        let dest = Connection::open_with_flags(&tmp, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+        dest.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE;")?;
+        dest.execute_batch(SCHEMA_V1)?;
+        let src_uri = sqlite_uri(path, "ro").ok_or("database path is not valid UTF-8")?;
+        let src_uri = src_uri.replace('\'', "''"); // SQL string escaping
+        dest.execute_batch(&format!("ATTACH DATABASE '{src_uri}' AS src;"))?;
+        let copy = (|| -> Result<(), Box<dyn std::error::Error>> {
+            dest.execute("INSERT INTO main.sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count) SELECT id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count FROM src.sessions WHERE id=?1", params![session])?;
+            dest.execute("INSERT INTO main.metrics(id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) SELECT id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels FROM src.metrics WHERE session_id=?1", params![session])?;
+            dest.execute("INSERT INTO main.events(id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload) SELECT id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload FROM src.events WHERE session_id=?1", params![session])?;
+            Ok(())
+        })();
+        let detached = dest.execute_batch("DETACH DATABASE src;");
+        copy?;
+        detached?;
+        // A true single-file DB: rollback journal mode, no sidecars.
+        let mode: String = dest.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if mode != "delete" { return Err(format!("could not leave WAL mode (journal_mode={mode})").into()); }
+        drop(dest);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        if out.exists() { return Err(format!("output appeared while exporting: {}", out.display()).into()); }
+        std::fs::rename(&tmp, &out)?;
+        Ok(())
+    })();
+    res.map_err(|e| cleanup_tmp(&tmp, e))?;
+    println!("exported session={session} to {}", out.display());
+    Ok(())
+}
+
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "echest <record|status|timeline|report|prune|watch> [options]\n  record  [--db PATH] [--seconds N] [--keep-sessions N]\n  status  [--db PATH] [--json]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]";
+const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
+#[cfg(feature = "tui")]
+const USAGE_TUI: &str = "\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
+const DEFAULT_ROTATE_SECONDS: u64 = 86_400; // rotate sessions daily by default
+const DEFAULT_MAX_DB_MB: u64 = 512;
 fn print_usage(to_stderr: bool) {
-    if to_stderr { eprintln!("{USAGE}"); } else { println!("{USAGE}"); }
+    #[cfg(feature = "tui")]
+    let usage = format!("{USAGE}{USAGE_TUI}");
+    #[cfg(not(feature = "tui"))]
+    let usage = USAGE.to_string();
+    if to_stderr { eprintln!("{usage}"); } else { println!("{usage}"); }
 }
 fn usage() -> ! {
     print_usage(true);
     std::process::exit(2)
 }
-const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind"];
+fn usage_err(msg: &str) -> ! {
+    eprintln!("error: {msg}");
+    usage()
+}
+const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind", "out", "rotate-seconds", "max-db-mb", "gap-seconds"];
 /// Reject unknown flags and stray positionals instead of silently ignoring
 /// them (a `--second 5` typo must not start an indefinite recording).
 /// Supports --flag=value as well as --flag value.
@@ -909,17 +1636,23 @@ fn validate_args(args: &[String], allowed: &[&str]) {
                 Some((n, v)) => (n, Some(v)),
                 None => (rest, None),
             };
-            if !allowed.contains(&name) { usage(); }
-            if inline.is_some() && !VALUE_FLAGS.contains(&name) { usage(); } // boolean flags take no value
+            if !allowed.contains(&name) { usage_err(&format!("unknown flag --{name}")); }
+            if inline.is_some() && !VALUE_FLAGS.contains(&name) { usage_err(&format!("--{name} takes no value")); } // boolean flags take no value
             if VALUE_FLAGS.contains(&name) && inline.is_none() {
-                if i + 1 >= args.len() { usage(); }
+                if i + 1 >= args.len() { usage_err(&format!("--{name} requires a value")); }
+                let val = &args[i + 1];
+                // Never swallow the next flag as a value (`--db --seconds`
+                // would record into a file named "--seconds").
+                if val.starts_with('-') && val.len() > 1 {
+                    usage_err(&format!("--{name} requires a value, got flag {val}; use --{name}={val} if it is really a value"));
+                }
                 i += 2;
                 continue;
             }
         } else if a.starts_with('-') && a.len() > 1 {
-            usage(); // unknown short flag (--help/-h handled before dispatch)
+            usage_err(&format!("unknown flag {a}")); // (--help/-h handled before dispatch)
         } else {
-            usage(); // stray positional argument
+            usage_err(&format!("unexpected argument {a}"));
         }
         i += 1;
     }
@@ -927,52 +1660,74 @@ fn validate_args(args: &[String], allowed: &[&str]) {
 fn opt(args: &[String], name: &str) -> Option<String> {
     let eq = format!("{name}=");
     for w in args.windows(2) {
-        if w[0] == name { return Some(w[1].clone()); }
+        if w[0] == name && !(w[1].starts_with('-') && w[1].len() > 1) { return Some(w[1].clone()); }
     }
     args.iter().find_map(|a| a.strip_prefix(&eq).map(|v| v.to_string()))
 }
 fn opt_parsed<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
-    opt(args, name).map(|s| s.parse().ok().unwrap_or_else(|| usage()))
+    opt(args, name).map(|s| s.parse().ok().unwrap_or_else(|| usage_err(&format!("invalid value for {name}: {s:?}"))))
 }
 fn opt_keep_sessions(args: &[String]) -> Option<i64> {
     match opt_parsed::<i64>(args, "--keep-sessions") {
         Some(k) if k >= 0 => Some(k),
-        Some(_) => usage(),
+        Some(_) => usage_err("--keep-sessions must be >= 0"),
         None => None,
     }
 }
 fn required_keep_sessions(args: &[String]) -> i64 {
     let keep: i64 = match opt(args, "--keep-sessions") {
-        Some(s) => s.parse().ok().unwrap_or_else(|| usage()),
-        None => usage(), // never default: a bare `prune` must not delete everything
+        Some(s) => s.parse().ok().unwrap_or_else(|| usage_err(&format!("invalid value for --keep-sessions: {s:?}"))),
+        None => usage_err("--keep-sessions is required for prune"), // never default: a bare `prune` must not delete everything
     };
-    if keep < 0 { usage(); }
+    if keep < 0 { usage_err("--keep-sessions must be >= 0"); }
     keep
 }
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 { usage(); }
+    let mut args: Vec<String> = std::env::args().collect();
     // --help/-h anywhere (incl. after a subcommand) shows usage; `help` works as first arg too.
-    if args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+    if args.len() >= 2 && (args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h")) {
         print_usage(false);
         return;
     }
-    let db = opt(&args, "--db").map(PathBuf::from).unwrap_or_else(default_db);
+    // No subcommand (bare `echest`, or flags only like `echest --seconds 5`) means
+    // record: autostart launchers and the systemd unit must never no-op silently.
+    if args.len() < 2 || args[1].starts_with('-') {
+        args.insert(1, "record".to_string());
+    }
+    let db = match opt(&args, "--db").map(PathBuf::from).or_else(default_db) {
+        Some(p) => p,
+        None => { eprintln!("error: HOME is unset and --db was not given"); std::process::exit(2); }
+    };
     let session = opt_parsed(&args, "--session");
     let res = match args[1].as_str() {
-        "record" => { validate_args(&args, &["db", "seconds", "keep-sessions"]); cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args)) }
-        "status" => { validate_args(&args, &["db", "json"]); cmd_status(&db, args.iter().any(|a| a == "--json")) }
+        "record" => {
+            validate_args(&args, &["db", "seconds", "keep-sessions", "rotate-seconds", "max-db-mb"]);
+            let rotate_seconds = opt_parsed::<u64>(&args, "--rotate-seconds").unwrap_or(DEFAULT_ROTATE_SECONDS);
+            if rotate_seconds == 0 { usage_err("--rotate-seconds must be > 0"); }
+            let max_db_mb = opt_parsed::<u64>(&args, "--max-db-mb").unwrap_or(DEFAULT_MAX_DB_MB);
+            cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args), Duration::from_secs(rotate_seconds), max_db_mb.saturating_mul(1024 * 1024))
+        }
+        "status" => { validate_args(&args, &["db", "json", "integrity"]); cmd_status(&db, args.iter().any(|a| a == "--json"), args.iter().any(|a| a == "--integrity")) }
         "timeline" => {
             validate_args(&args, &["db", "session", "limit", "json", "since", "until", "metric", "kind"]);
-            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if s < 0.0 { usage() } else { (s * 1e9) as i64 });
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if !s.is_finite() || s < 0.0 { usage_err(&format!("{name} must be a finite number >= 0")) } else { (s * 1e9) as i64 });
             let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
             cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
         }
         "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
+        "freeze" => { validate_args(&args, &["db", "session", "gap-seconds"]); cmd_freeze(&db, session, opt_parsed(&args, "--gap-seconds").unwrap_or(3)) }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
-        _ => usage(),
+        #[cfg(feature = "tui")]
+        "tui" => {
+            validate_args(&args, &["db", "session", "since", "until", "metric", "kind"]);
+            let secs = |name: &str| opt_parsed::<f64>(&args, name).map(|s| if !s.is_finite() || s < 0.0 { usage_err(&format!("{name} must be a finite number >= 0")) } else { (s * 1e9) as i64 });
+            let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
+            tui::cmd_tui(&db, session, &filter)
+        }
+        "export" => { validate_args(&args, &["db", "session", "out"]); cmd_export(&db, session, opt(&args, "--out").map(PathBuf::from)) }
+        _ => usage_err(&format!("unknown command {}", args[1])),
     };
     if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }
 }
@@ -989,6 +1744,7 @@ mod tests {
         assert_eq!(p.utime, 100.0);
         assert_eq!(p.stime, 20.0);
         assert_eq!(p.starttime, 555);
+        assert_eq!(p.state, 'S');
         assert_eq!(p.rss_pages, 42); // field 24; 999 above is field 23 (vsize)
     }
     #[test]
@@ -999,6 +1755,9 @@ mod tests {
         assert_eq!(parse_hypr_line("closewindow>>0x1,Secret Title").unwrap().1, "0x1");
         assert_eq!(parse_hypr_line("activewindow>>firefox,Secret Title").unwrap().1, "firefox");
         assert_eq!(parse_hypr_line("workspace>>2").unwrap().1, "2");
+        // Title-bearing events: no title may reach the DB through the catch-all.
+        assert_eq!(parse_hypr_line("windowtitle>>Secret Title").unwrap().1, "");
+        assert_eq!(parse_hypr_line("windowtitlev2>>0x1,Secret Title").unwrap().1, "0x1");
     }
     #[test]
     fn no_catchup_after_missed_deadline() {
@@ -1013,7 +1772,7 @@ mod tests {
         assert!(parse_cpu("cpu  1 2 3 4 5 6 7 8 9 10\n").len() == 10);
         let d = parse_diskstats("   7       0 loop0 1 0 8 0 2 0 16 0 0 0 0 0 0 0 0 0 0\n 259       0 nvme0n1 10 0 100 0 20 0 200 0 0 0 0 0 0 0 0 0 0\n");
         assert_eq!(d.len(), 4);
-        assert!(matches!(&d[0], Obs::Metric { metric, value: Some(v), .. } if metric=="disk.read_bytes" && *v==51200.0));
+        assert!(matches!(&d[0], Obs::Metric { metric, value: Some(v), .. } if *metric=="disk.read_bytes" && *v==51200.0));
         let n = parse_netdev("Inter-|   Receive        |  Transmit\n  eth0: 1000 1 0 0 0 0 0 0 2000 2 0 0 0 0 0 0\n");
         assert_eq!(n.len(), 2);
         assert_eq!(fmt_time(0), "1970-01-01 00:00:00Z");
@@ -1076,6 +1835,29 @@ mod tests {
         assert_eq!(label_value(l, "comm"), Some("weird_name"));
         assert_eq!(label_value(l, "nope"), None);
         assert_eq!(label_value("comm=a=b", "comm"), Some("a=b"));
+    }
+    #[test]
+    fn value_groups_numbers_parameters() {
+        assert_eq!(value_groups(0, 8), "");
+        assert_eq!(value_groups(1, 3), "(?1,?2,?3)");
+        assert_eq!(value_groups(2, 2), "(?1,?2),(?3,?4)");
+    }
+    #[test]
+    fn sqlite_uri_escapes_path() {
+        assert_eq!(sqlite_uri(Path::new("/tmp/a b?#.db"), "ro").unwrap(), "file:/tmp/a%20b%3F%23.db?mode=ro");
+        assert_eq!(sqlite_uri(Path::new("/data/echest.db"), "ro").unwrap(), "file:/data/echest.db?mode=ro");
+    }
+    #[test]
+    fn psi_loadavg_vmstat_parsers() {
+        let p = parse_psi("memory", "some avg10=1.50 avg60=0.25 avg300=0.01 total=123456\nfull avg10=0.75 avg60=0.10 avg300=0.00 total=65432\n");
+        assert!(p.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="psi.memory.some.avg10" && *v==1.5)));
+        assert!(p.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="psi.memory.full.total_us" && *v==65432.0)));
+        let l = parse_loadavg("0.52 0.58 0.59 2/1234 5678\n");
+        assert!(l.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="load.1min" && *v==0.52)));
+        assert!(l.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="proc.runnable" && *v==2.0)));
+        let vm = parse_vmstat("pswpin 10\npswpout 4\noom_kill 1\nnr_free_pages 99\n");
+        assert_eq!(vm.len(), 3);
+        assert!(vm.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="vm.oom_kill" && *v==1.0)));
     }
     #[test]
     fn meminfo_bytes() {
