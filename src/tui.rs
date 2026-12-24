@@ -1,6 +1,11 @@
 //! Interactive terminal explorer (hand-rolled, std + libc only).
 //! Shortcut: no ratatui/crossterm — ANSI escapes + termios raw mode via the
 //! already-vendored libc. Upgrade only if this stops being enough.
+//!
+//! One thread: read keys, update `App`, let `build_lines` turn it into one
+//! string per screen row, and `diff_frame` send the rows that changed. Rows are
+//! held in memory (`Loaded`); `App::view` lists the ones that pass the filter,
+//! and `selected`/`scroll` are positions in that view.
 
 use crate::{cpu_totals, fmt_time, latest_session, load_timeline, now_ns, open_db_readonly, peak_rates, ProcCpu, TimelineFilter, TimelineRow};
 use rusqlite::{params, Connection};
@@ -14,6 +19,7 @@ static STOP: &AtomicBool = &crate::STOP;
 
 // ---------- terminal ----------
 static SAVED: std::sync::OnceLock<std::sync::Mutex<Option<libc::termios>>> = std::sync::OnceLock::new();
+/// Leave raw mode, mouse reporting and the alternate screen. Safe to call twice.
 fn restore_terminal() {
     if let Some(m) = SAVED.get().and_then(|mm| mm.lock().ok()).and_then(|g| *g) {
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &m) };
@@ -22,6 +28,7 @@ fn restore_terminal() {
     let _ = write!(so, "\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?25h\x1b[?1049l");
     let _ = so.flush();
 }
+/// Raw mode for as long as it lives; also undone on panic.
 struct RawGuard;
 impl RawGuard {
     fn enable() -> Result<RawGuard, Box<dyn std::error::Error>> {
@@ -57,6 +64,7 @@ impl RawGuard {
 impl Drop for RawGuard {
     fn drop(&mut self) { restore_terminal(); }
 }
+/// (columns, rows), 80x24 if the terminal does not say.
 fn term_size() -> (usize, usize) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
@@ -66,6 +74,7 @@ fn term_size() -> (usize, usize) {
         (80, 24)
     }
 }
+/// Wait up to `ms` for input.
 fn poll_readable(ms: i32) -> bool {
     let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
     // HUP/ERR too: on terminal hangup poll wakes without POLLIN, and ignoring
@@ -128,6 +137,7 @@ impl InputParser {
             self.pos = 0;
         }
     }
+    /// Add bytes and return the keys they complete.
     fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -296,6 +306,7 @@ fn push_bg(out: &mut String, c: (u8, u8, u8)) {
 }
 fn rgb_fg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_fg(&mut s, c); s }
 fn rgb_bg(c: (u8, u8, u8)) -> String { let mut s = String::new(); push_bg(&mut s, c); s }
+/// Mix two colors: `f` 0 is `a`, 1 is `b`.
 fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
     let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * f).round().clamp(0.0, 255.0) as u8;
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
@@ -502,6 +513,8 @@ const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("jump-trough", "Jump to trough value"),
     ("globe", "Toggle globe view"),
 ];
+/// Match `query` as a subsequence of `candidate`; None if it is not one.
+/// Higher is better: word starts and consecutive letters count extra.
 fn fuzzy_score(query: &str, candidate: &str) -> Option<u32> {
     if query.is_empty() { return Some(50); }
     let q: Vec<char> = query.to_lowercase().chars().collect();
@@ -529,6 +542,7 @@ fn palette_filtered<'a>(query: &str, cmds: &'a [(&'static str, &'static str)]) -
 }
 
 // ---------- app state ----------
+/// The loaded rows of a session and everything derived from them once.
 struct Loaded {
     session: i64,
     session_open: bool,
@@ -556,6 +570,7 @@ fn load_window(conn: &Connection, session: i64, filter: &TimelineFilter) -> Resu
 /// Identity of a row that survives a reload, unlike its index.
 type RowKey = (bool, i64);
 fn row_key(r: &TimelineRow) -> RowKey { (r.is_metric, r.id) }
+/// Load a session (the newest if none is given) and derive summary and severity.
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
     let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), row_text: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
@@ -689,6 +704,7 @@ impl App {
         if self.selected >= self.view.len() { self.selected = self.view.len().saturating_sub(1); }
         self.clamp_scroll(usize::MAX);
     }
+    /// Scroll just enough to show the selected row in `height` rows.
     fn clamp_scroll(&mut self, height: usize) {
         let h = if height == usize::MAX { 10 } else { height.max(1) };
         if self.selected < self.scroll { self.scroll = self.selected; }
@@ -748,12 +764,14 @@ impl App {
             else { self.status = "bookmark not in current filter".into(); }
         }
     }
+    /// Go to the highest or lowest value in view, across all metrics shown.
     fn jump_extreme(&mut self, peak: bool) {
         let best = self.view.iter().enumerate().filter_map(|(pos, &ri)| self.loaded.rows[ri].value.map(|v| (pos, v)))
             .max_by(|a, b| if peak { a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal) } else { b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) });
         if let Some((pos, v)) = best { self.selected = pos; self.status = format!("{} value {v}", if peak { "peak" } else { "trough" }); }
         else { self.status = "no numeric rows in view".into(); }
     }
+    /// Run a PALETTE_COMMANDS id; true means quit.
     fn run_palette(&mut self, id: &str) -> bool {
         match id {
             "quit" => return true,
@@ -783,6 +801,7 @@ impl App {
         }
         false
     }
+    /// SGR mouse report. `code` bits: 0-1 button (3 = none), 5 motion, 6 wheel.
     fn handle_mouse(&mut self, code: u32, x: u16, y: u16, release: bool) {
         if release { self.mouse_down = false; return; }
         let (x, y) = (x.saturating_sub(1) as usize, y.saturating_sub(1) as usize); // SGR coords are 1-based
@@ -887,8 +906,8 @@ impl App {
             }
         }
     }
+    /// Returns true to quit.
     fn handle_key(&mut self, k: Key) -> bool {
-        // returns true to quit
         if self.mode != Mode::FilterInput { self.sync_view(); } // the keys below index into the view
         if let Key::Mouse { code, x, y, release } = k {
             if self.mode != Mode::FilterInput { self.handle_mouse(code, x, y, release); }
@@ -1049,6 +1068,7 @@ fn char_width(c: char) -> usize {
         || (0x20000..=0x3FFFD).contains(&u) { return 2; }
     1
 }
+/// Cut or pad to exactly `w` columns.
 fn trunc(s: &str, w: usize) -> String {
     // Single pass by display width (the old loop recounted per pad char,
     // O(w^2), and this runs for every line of every frame). Control chars are
@@ -1177,6 +1197,7 @@ fn gauge(pct: f64, w: usize) -> String {
     let filled = ((pct / 100.0) * w as f64).round().clamp(0.0, w as f64) as usize;
     "█".repeat(filled) + &"░".repeat(w - filled)
 }
+/// Draw a titled border around `content`, whose lines must already be w-2 wide.
 fn box_frame(title: &str, content: &[String], w: usize, h: usize, focused: bool, theme: &Theme) -> Vec<String> {
     if w == 0 || h == 0 { return Vec::new(); }
     let border = if focused { format!("\x1b[1m{}", rgb_fg(theme.accent)) } else { "\x1b[90m".to_string() };
@@ -1260,6 +1281,7 @@ fn detail_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let wrapped = lines.iter().flat_map(|l| wrap(l, w)).map(|l| trunc(&l, w)).collect();
     scrolled(wrapped, &mut app.detail_scroll, h)
 }
+/// The visible timeline rows with cursor, bookmarks, highlight and scrollbar.
 fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     app.layout.timeline_visible = h;
     app.clamp_scroll(h);
@@ -1301,6 +1323,7 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     }
     out
 }
+/// Rotate a point on the unit sphere; z > 0 faces the viewer.
 fn project(lat: f64, lon: f64, yaw: f64, pitch: f64) -> (f64, f64, f64) {
     let lam = lon + yaw;
     let x = lat.cos() * lam.sin();
@@ -1344,6 +1367,7 @@ fn continent_at(y0: f64, c: f64, lon: f64) -> f64 {
 }
 #[cfg(test)]
 fn continent(lat: f64, lon: f64) -> f64 { continent_at(lat.sin(), lat.cos(), lon) }
+/// Lookup tables for `severity_at`, built in one pass over the rows.
 #[derive(Default)]
 struct SeverityMaps {
     cpu_busy: std::collections::BTreeMap<i64, f64>, // elapsed -> busy fraction 0..1
@@ -1355,6 +1379,7 @@ struct SeverityMaps {
     rates: HashMap<(u32, u32, i64), f64>, // (label id, metric id, end elapsed) -> units/s
     mem_total: f64,
 }
+/// Small id for a string, the same one every time.
 fn intern(map: &mut HashMap<String, u32>, s: &str) -> u32 {
     if let Some(&id) = map.get(s) { return id; }
     let id = map.len() as u32;
@@ -1390,6 +1415,7 @@ fn severity_maps_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> SeverityMaps
 }
 #[cfg(test)]
 fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps { severity_maps_with_cpu(rows, &cpu_series(rows)) }
+/// How alarming a row is, 0..1. Rough hand-picked scales; only the globe uses it.
 fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     if !row.is_metric {
         return match row.name.as_str() {
@@ -1445,6 +1471,8 @@ fn globe_radius(canvas_w: usize, sub_h: usize, zoom: f64) -> f64 {
 fn tier_label(sev: f64) -> &'static str {
     if sev >= 0.85 { "CRITICAL" } else if sev >= 0.65 { "HIGH" } else if sev >= 0.45 { "MEDIUM" } else if sev >= 0.2 { "low" } else { "normal" }
 }
+/// The globe: one marker per ~1/240 of the rows, longitude is time, latitude
+/// the metric family, size the severity. Refills `globe_markers` for the mouse.
 fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let theme = *app.theme();
     let pitch = app.globe_pitch + (app.frame_count as f64 * 0.006).sin() * 0.25;
@@ -1598,12 +1626,14 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     while lines.len() < h { lines.push(" ".repeat(w)); }
     lines
 }
+/// Render the whole screen: exactly `height` lines. Also records in
+/// `app.layout` where things are, for the mouse.
 fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
     app.sync_view();
     app.frame_count += 1;
     let theme = *app.theme();
     let live = app.loaded.session_open;
-    // Pulse animation frames (borrowed idea from design prototype).
+    // Pulse animation frames.
     const PULSE: [&str; 8] = ["○", "◔", "◑", "◕", "●", "◕", "◑", "◔"];
     let dot = if live { PULSE[((app.frame_count / 2) % 8) as usize] } else { "○" };
     let header_plain = trunc(&format!("▟█▛ ECHEST session={} {dot} {} · rows={}/{} · {}s{}",

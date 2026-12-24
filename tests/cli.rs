@@ -1,3 +1,4 @@
+//! End-to-end tests of every command, run against the real binary.
 mod common;
 use common::{bin, tmp, wait_until_recording, ChildGuard};
 use std::process::{Command, Stdio};

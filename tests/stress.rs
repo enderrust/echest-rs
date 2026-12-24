@@ -1,4 +1,5 @@
-//! Phase 7 stress tests: event burst, process churn, storage failure surfacing.
+//! Stress tests: event bursts, process churn, storage failures, locks, rotation.
+//! They run the real binary against a fake Hyprland socket, for seconds each.
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;

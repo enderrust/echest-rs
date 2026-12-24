@@ -1,5 +1,15 @@
-//! Echest prototype: local-first Linux incident recorder.
-//! Std-only collectors + one blocking Hyprland reader thread + SQLite.
+//! Echest: local-first Linux incident recorder.
+//!
+//! `record` samples /proc and /sys on the main thread, each source on its own
+//! interval, and takes events from two reader threads (Hyprland's socket and
+//! journalctl) through one bounded queue. Rows are buffered for about a second
+//! and written to SQLite in one transaction. A third thread deletes old
+//! sessions whenever a new one starts. Every other command opens the database
+//! read-only and works while recording, except `prune`.
+//!
+//! Times: `elapsed_ns` is monotonic time since the session started and orders
+//! everything; `wall_unix_ns` is only for showing a date.
+//!
 //! Shortcut: no async runtime / mio / serde. Upgrade only if measurements demand it.
 
 #[cfg(feature = "tui")]
@@ -23,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Set by a signal; every loop checks it at least once a second.
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst); }
 
@@ -80,13 +91,15 @@ DROP INDEX IF EXISTS idx_m_quality;
 fn now_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
+/// Unix nanoseconds as "YYYY-MM-DD HH:MM:SSZ" (UTC).
 fn fmt_time(ns: i64) -> String {
     let s = ns.div_euclid(1_000_000_000);
     let (days, secs) = (s.div_euclid(86400), s.rem_euclid(86400));
     let (y, m, d) = civil(days);
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
-fn civil(days: i64) -> (i64, i64, i64) { // Howard Hinnant's algorithm
+/// Days since 1970 to (year, month, day), after Howard Hinnant's civil_from_days.
+fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -112,15 +125,19 @@ enum Obs {
     Metric { metric: Cow<'static, str>, value: Option<f64>, unit: &'static str, quality: &'static str, labels: String },
     Event { kind: String, source: &'static str, payload: String },
 }
+/// A good reading.
 fn m(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str) -> Obs {
     Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels: String::new() }
 }
+/// Like `m`, with "k=v k=v" labels.
 fn ml(metric: impl Into<Cow<'static, str>>, value: f64, unit: &'static str, labels: String) -> Obs {
     Obs::Metric { metric: metric.into(), value: Some(value), unit, quality: "ok", labels }
 }
+/// A reading that could not be taken. Stored, so a gap is never read as zero.
 fn unavailable(metric: impl Into<Cow<'static, str>>) -> Obs {
     Obs::Metric { metric: metric.into(), value: None, unit: "", quality: "unavailable", labels: String::new() }
 }
+/// An event; the payload is cut at 512 characters.
 fn ev(kind: &str, source: &'static str, payload: String) -> Obs {
     Obs::Event { kind: kind.into(), source, payload: payload.chars().take(512).collect() }
 }
@@ -130,6 +147,7 @@ const CPU_METRICS: [&str; 10] = [
     "cpu.user_ticks", "cpu.nice_ticks", "cpu.system_ticks", "cpu.idle_ticks", "cpu.iowait_ticks",
     "cpu.irq_ticks", "cpu.softirq_ticks", "cpu.steal_ticks", "cpu.guest_ticks", "cpu.guest_nice_ticks",
 ];
+/// The aggregate "cpu " line of /proc/stat.
 fn parse_cpu(s: &str) -> Vec<Obs> {
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("cpu ") {
@@ -156,6 +174,8 @@ fn parse_meminfo(s: &str) -> Vec<Obs> {
     }
     if out.is_empty() { vec![unavailable("mem.available_bytes")] } else { out }
 }
+/// Counters per block device, partitions included. Sectors in this file are
+/// always 512 bytes, whatever the disk uses.
 fn parse_diskstats(s: &str) -> Vec<Obs> {
     let mut out = Vec::new();
     for line in s.lines() {
@@ -254,7 +274,9 @@ fn parse_vmstat(s: &str) -> Vec<Obs> {
     }
     if out.is_empty() { vec![unavailable("vm.oom_kill")] } else { out }
 }
+/// The fields we need from /proc/PID/stat; times in clock ticks.
 struct ProcStat { pid: i64, comm: String, state: char, utime: f64, stime: f64, starttime: i64, rss_pages: i64 }
+/// Parse /proc/PID/stat; None if it is truncated or malformed.
 fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     // comm may contain spaces/parens: pid before first '(', rest after LAST ')'.
     let open = s.find('(')?;
@@ -277,9 +299,10 @@ fn parse_proc_stat(s: &str) -> Option<ProcStat> {
     }
     Some(ProcStat { pid, comm, state: state?, utime: utime?, stime: stime?, starttime: starttime?, rss_pages: rss_pages? })
 }
+/// "EVENT>>DATA" to (kind, payload), without window titles.
 fn parse_hypr_line(line: &str) -> Option<(String, String)> {
     let (kind, data) = line.trim_end().split_once(">>")?;
-    // Never store full window titles (SECURITY.md): strip title fields per event shape.
+    // Never store full window titles: strip title fields per event shape.
     let payload = match kind {
         // openwindow>>ADDR,WS,CLASS,TITLE
         "openwindow" => data.split(',').take(3).collect::<Vec<_>>().join(","),
@@ -329,6 +352,9 @@ struct CollectState {
 fn proc_changed(last: &HashMap<(i64, i64), (f64, f64)>, key: (i64, i64), cpu: f64, rss: f64) -> bool {
     last.get(&key) != Some(&(cpu, rss))
 }
+/// One pass over /proc: changed counters, plus start and exit events derived
+/// from comparing with the previous pass. A process living between two passes
+/// (2s) is never seen.
 fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     static PAGE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let page = *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64);
@@ -403,6 +429,7 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     }
     out
 }
+/// Temperatures (`thermal`) or batteries.
 fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
     let mut out = Vec::new();
     if thermal {
@@ -470,7 +497,9 @@ fn hypr_candidates() -> Vec<PathBuf> {
     }
     out
 }
+/// (kind, source, payload, arrival time) from a reader thread.
 type EventMsg = (String, &'static str, String, Instant);
+/// Hyprland event reader. Reconnects with backoff for as long as we record.
 fn hypr_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync::Arc<AtomicU64>) {
     let mut backoff = Duration::from_secs(1);
     while !STOP.load(Ordering::SeqCst) {
@@ -650,6 +679,7 @@ fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::Error
 }
 /// 100 rows x 8 columns stays far below SQLITE_MAX_VARIABLE_NUMBER.
 const INSERT_CHUNK: usize = 100;
+/// "(?1,?2),(?3,?4)": placeholders for `n` rows of `cols` columns.
 fn value_groups(n: usize, cols: usize) -> String {
     let mut sql = String::with_capacity(n * (cols * 3 + 3));
     for i in 0..n {
@@ -840,6 +870,7 @@ const MIN_ROTATE_ROWS: u64 = 10_000;
 /// turned an event burst into a burst of WAL writes on the recorder thread.
 /// Events are still drained every tick, so the bounded queue keeps moving.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// Ctrl-C, systemctl stop and a closed terminal all end in a clean shutdown.
 fn install_signals() {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
@@ -853,6 +884,7 @@ fn optimize(conn: &Connection) {
         log_err!("optimize error (continuing): {e}");
     }
 }
+/// Mark a session as ended and store its final counters.
 fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) -> rusqlite::Result<()> {
     conn.execute("UPDATE sessions SET ended_at_unix_ns=?1, dropped_samples=?2, inserted_samples=?3 WHERE id=?4",
         params![now_ns(), dropped as i64, inserted as i64, session])?;
@@ -866,8 +898,6 @@ fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u64) 
     }
     Ok(())
 }
-/// Exclusive non-blocking lock shared by every writer (record, prune).
-/// Held until process exit; the kernel releases it even on SIGKILL.
 /// A crashed/killed recorder leaves its session OPEN. Holding the lock proves
 /// no recorder is running, so close such sessions with their last observed time.
 fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
@@ -886,6 +916,8 @@ fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
       events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
       WHERE ended_at_unix_ns IS NULL", [])
 }
+/// Exclusive non-blocking lock shared by every writer (record, prune). Held
+/// until the returned file is dropped; the kernel releases it even on SIGKILL.
 fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
     let mut lock_os = db_path.to_path_buf().into_os_string();
     lock_os.push(".lock");
@@ -899,6 +931,8 @@ fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::
     }
     Ok(lock_file)
 }
+/// The recorder: runs until a signal or the deadline. After setup, no storage
+/// problem may end it; it logs, counts what it loses and goes on.
 fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>, rotate_after: Duration, max_db_bytes: u64, journal: bool) -> CmdResult {
     install_signals();
     // main() makes a closed pipe fatal for query commands. The recorder must
@@ -929,7 +963,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     // Reader threads are never joined: process exit / duration end terminates
     // them; STOP is only checked on reconnect.
 
-    // Spec intervals (PROJECT_SPEC.md), deadlines reset without catch-up bursts.
+    // Seconds between samples per collector. CPU doubles as the heartbeat that
+    // `freeze` looks for gaps in, so it must stay at 1.
     let mut sched: Vec<(&str, Duration, Instant)> = [
         ("cpu", 1), ("mem", 2), ("disk", 1), ("net", 2), ("proc", 2), ("thermal", 5), ("battery", 10),
         ("psi", 1), ("loadavg", 2), ("vmstat", 2),
@@ -1076,6 +1111,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
 fn tick_timeout(next: Instant) -> Duration {
     next.duration_since(Instant::now()).clamp(Duration::from_millis(10), Duration::from_secs(1))
 }
+/// Run every collector whose deadline has passed.
 fn collect_if_due(sched: &mut [(&str, Duration, Instant)], state: &mut CollectState) -> Vec<Obs> {
     let now = Instant::now();
     let mut out = Vec::new();
@@ -1107,6 +1143,7 @@ fn printable(s: &str) -> Cow<'_, str> {
 fn json_num(v: Option<f64>) -> String {
     match v { Some(x) if x.is_finite() => format!("{x}"), _ => "null".into() }
 }
+/// List sessions; with `full_integrity` also check the whole file.
 fn cmd_status(path: &Path, json: bool, full_integrity: bool, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
     // Integrity scans read every page (full) or most of it (quick): a routine
@@ -1229,6 +1266,7 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, newest: bool, f:
     out.sort_by(|a, b| a.elapsed.cmp(&b.elapsed).then(a.wall.cmp(&b.wall)).then(b.is_metric.cmp(&a.is_metric)).then(a.name.cmp(&b.name)).then(a.id.cmp(&b.id)));
     Ok(out)
 }
+/// Print the first `limit` matching rows as text or JSON.
 fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
@@ -1241,7 +1279,7 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
         eprintln!("note: timeline truncated at {limit} rows; raise --limit to see more");
     }
     if json {
-        // Machine-readable output (Phase 6): timeline only; `report` stays human-readable prose.
+        // Machine-readable output: timeline and status only; `report` stays human-readable prose.
         let items: Vec<String> = rows.iter().take(limit).map(|r| {
             if r.is_metric {
                 let v = json_num(r.value);
@@ -1271,6 +1309,8 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
 /// Limits that keep a report of a day-long session readable.
 const REPORT_MAX_FLAGS: usize = 50;
 const REPORT_MAX_EVENTS: i64 = 100;
+
+/// Summarize one session. Streams its rows: long sessions have millions.
 fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
@@ -1408,6 +1448,7 @@ fn counter_delta(conn: &Connection, session: i64, metric: &str, from: i64, to: i
     let b = counter_at(conn, session, metric, to, false)?;
     if b >= a { Some(b - a) } else { None }
 }
+/// CPU busy % over a period, from the counters around it.
 fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Option<f64> {
     let (mut total, mut idle) = (0.0, 0.0);
     for name in CPU_METRICS {
@@ -1503,13 +1544,13 @@ fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut imp
     outln!(out, "\n## Limitations\n- Counters are cumulative: the deltas cover the whole period, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
     Ok(())
 }
-/// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
-/// already counts them inside user/nice, so summing them double-counts.
 /// (dev=…, metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
 /// resets/decreases yield no interval. labels look like "dev=nvme0n1".
 type DiskKey = (String, String); // (dev, metric)
 type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)
 type DiskFlags = Vec<(DiskKey, f64, i64)>; // intervals over 100 MB/s: (key, bytes/s, elapsed_ns)
+/// Highest rate per device and direction, plus every interval over 100 MB/s.
+/// Rows must come in time order per device.
 fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusqlite::Error>>) -> Result<(DiskPeaks, DiskFlags), rusqlite::Error> {
     let mut last: std::collections::HashMap<(String, String), (i64, f64)> = Default::default();
     let mut peaks: DiskPeaks = Default::default();
@@ -1536,6 +1577,8 @@ fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusq
     }
     Ok((peaks, flags))
 }
+/// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
+/// already counts them inside user/nice, so summing them double-counts.
 fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Error>>) -> Result<std::collections::BTreeMap<i64, (f64, f64)>, rusqlite::Error> {
     let mut by_t: std::collections::BTreeMap<i64, (f64, f64)> = Default::default();
     for r in rows {
@@ -1547,10 +1590,9 @@ fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Er
     }
     Ok(by_t)
 }
-/// Lightweight live view (the deliberate anti-TUI: no new crates, no raw
-/// terminal mode — clears the screen and reprints a summary every 2s, Ctrl-C
-/// to exit). Reads via the read-only connection, so it can watch a running
-/// recorder. Full interactive TUI stays deferred (see CHANGELOG Phase 6).
+/// Lightweight live view without raw terminal mode, so its output can be
+/// scrolled and copied (`tui` is the interactive one). Clears the screen and reprints a summary every 2s, Ctrl-C
+/// to exit.
 fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     install_signals();
     let conn = open_db_readonly(path)?;
@@ -1624,6 +1666,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+/// Delete all but the newest `keep` sessions and give the space back.
 fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std::error::Error>> {
     let ids: Vec<i64> = {
         let mut st = conn.prepare("SELECT id FROM sessions ORDER BY id DESC")?;
@@ -1814,6 +1857,7 @@ fn sqlite_uri(path: &Path, mode: &str) -> String {
     u.push_str(mode);
     u
 }
+/// Remove a failed export's temporary files, passing the error through.
 fn cleanup_tmp(tmp: &Path, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
     let _ = std::fs::remove_file(tmp);
     for suffix in ["-wal", "-shm"] {
@@ -1899,6 +1943,7 @@ fn usage_err(msg: &str) -> ! {
     eprintln!("error: {msg}");
     usage()
 }
+/// Flags that take a value; all others are switches.
 const VALUE_FLAGS: &[&str] = &["db", "seconds", "keep-sessions", "session", "limit", "since", "until", "metric", "kind", "out", "rotate-seconds", "max-db-mb", "gap-seconds"];
 /// Reject unknown flags and stray positionals instead of silently ignoring
 /// them (a `--second 5` typo must not start an indefinite recording).
@@ -1933,6 +1978,7 @@ fn validate_args(args: &[String], allowed: &[&str]) {
         i += 1;
     }
 }
+/// Value of a flag, given as "--name value" or "--name=value".
 fn opt(args: &[String], name: &str) -> Option<String> {
     let eq = format!("{name}=");
     for w in args.windows(2) {
@@ -1950,6 +1996,7 @@ fn opt_path(raw: &[OsString], name: &str) -> Option<PathBuf> {
     }
     raw.iter().find_map(|a| a.as_bytes().strip_prefix(eq.as_bytes()).map(|v| PathBuf::from(OsStr::from_bytes(v))))
 }
+/// Like `opt`, parsed; an invalid value ends the program with a usage error.
 fn opt_parsed<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     opt(args, name).map(|s| s.parse().ok().unwrap_or_else(|| usage_err(&format!("invalid value for {name}: {s:?}"))))
 }
