@@ -874,7 +874,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
             // Retention (VACUUM!) must not stall collection. It runs on its own
             // connection/thread; the new session is already inserted, and the
             // active session is the newest, so +1 keeps it plus `keep` old ones.
-            retention_threads.push(spawn_retention(db_path.clone(), keep_sessions.map(|k| k + 1), max_db_bytes));
+            retention_threads.push(spawn_retention(db_path.clone(), keep_sessions.map(|k| k.saturating_add(1)), max_db_bytes));
             println!("session rotated: recording session={session}");
             continue;
         }

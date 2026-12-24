@@ -612,3 +612,17 @@ fn non_utf8_paths_work() {
     assert!(ex.status.success(), "{}", String::from_utf8_lossy(&ex.stderr));
     assert!(std::path::Path::new(&out_path).exists());
 }
+#[test]
+fn huge_keep_sessions_keeps_everything_across_rotation() {
+    let db = tmp("hugekeep");
+    for _ in 0..2 {
+        assert!(Command::new(bin()).args(["record", "--db", &db, "--seconds", "0"]).output().unwrap().status.success());
+    }
+    let max = i64::MAX.to_string();
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "3", "--rotate-seconds", "2", "--keep-sessions", &max]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("session rotated"));
+    let status = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    let s = String::from_utf8_lossy(&status.stdout);
+    assert_eq!(s.matches("session=").count(), 4, "no session may be pruned: {s}");
+}
