@@ -1154,14 +1154,20 @@ fn cmd_status(path: &Path, json: bool, full_integrity: bool, out: &mut impl Writ
 }
 #[derive(Default)]
 struct TimelineRow {
+    id: i64, // row id in its own table: metrics and events count separately
     elapsed: i64, wall: i64, is_metric: bool, name: String,
     value: Option<f64>, quality: String, labels: String, source: String, payload: String,
 }
 #[derive(Default, Clone, PartialEq)]
 struct TimelineFilter { since_ns: Option<i64>, until_ns: Option<i64>, metric: Option<String>, kind: Option<String> }
-fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
+/// Metrics and events of a session merged in time order. Each table gives up
+/// to `limit`+1 matching rows (the extra one reveals truncation), so callers
+/// must cut the result: at the end, or at the start when `newest` asked for the
+/// last rows instead of the first.
+fn load_timeline(conn: &Connection, session: i64, limit: usize, newest: bool, f: &TimelineFilter) -> Result<Vec<TimelineRow>, Box<dyn std::error::Error>> {
     use rusqlite::types::Value;
     let mut out = Vec::new();
+    let order = if newest { "DESC" } else { "ASC" };
     // Saturating: `limit as i64 + 1` wraps to 0 (empty output) for extreme limits.
     let fetch = i64::try_from(limit).unwrap_or(i64::MAX - 1) + 1;
     // Filters are applied in SQL before LIMIT, so --limit counts matching rows only.
@@ -1173,36 +1179,36 @@ fn load_timeline(conn: &Connection, session: i64, limit: usize, f: &TimelineFilt
         _ => (true, true),
     };
     let kind_match = match f.kind.as_deref() { Some("metric") | Some("event") | None => None, Some(k) => Some(k) };
-    let (mut msql, mut mvals) = ("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels FROM metrics WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
+    let (mut msql, mut mvals) = ("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels,id FROM metrics WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
     if let Some(s) = f.since_ns { msql += &format!(" AND elapsed_ns>=?{}", mvals.len() + 1); mvals.push(s.into()); }
     if let Some(s) = f.until_ns { msql += &format!(" AND elapsed_ns<=?{}", mvals.len() + 1); mvals.push(s.into()); }
     if !want_metric || kind_match.is_some() { msql += " AND 1=0"; }
     if let Some(m) = &f.metric { msql += &format!(" AND metric=?{}", mvals.len() + 1); mvals.push(m.clone().into()); }
-    msql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", mvals.len() + 1);
+    msql += &format!(" ORDER BY elapsed_ns {order},id {order} LIMIT ?{}", mvals.len() + 1);
     mvals.push(fetch.into()); // +1 row detects truncation in cmd_timeline
     let mut st = conn.prepare(&msql)?;
-    let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
+    let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?)))?;
     for r in rows {
-        let (el, wall, metric, v, q, labels) = r?;
-        out.push(TimelineRow { elapsed: el, wall, is_metric: true, name: metric, value: v, quality: q, labels, ..Default::default() });
+        let (el, wall, metric, v, q, labels, id) = r?;
+        out.push(TimelineRow { id, elapsed: el, wall, is_metric: true, name: metric, value: v, quality: q, labels, ..Default::default() });
     }
     drop(st);
-    let (mut esql, mut evals) = ("SELECT elapsed_ns,wall_unix_ns,kind,source,payload FROM events WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
+    let (mut esql, mut evals) = ("SELECT elapsed_ns,wall_unix_ns,kind,source,payload,id FROM events WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
     if let Some(s) = f.since_ns { esql += &format!(" AND elapsed_ns>=?{}", evals.len() + 1); evals.push(s.into()); }
     if let Some(s) = f.until_ns { esql += &format!(" AND elapsed_ns<=?{}", evals.len() + 1); evals.push(s.into()); }
     if !want_event || f.metric.is_some() { esql += " AND 1=0"; }
     if let Some(k) = kind_match { esql += &format!(" AND kind=?{}", evals.len() + 1); evals.push(k.to_string().into()); }
-    esql += &format!(" ORDER BY elapsed_ns LIMIT ?{}", evals.len() + 1);
+    esql += &format!(" ORDER BY elapsed_ns {order},id {order} LIMIT ?{}", evals.len() + 1);
     evals.push(fetch.into());
     let mut st = conn.prepare(&esql)?;
-    let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+    let rows = st.query_map(rusqlite::params_from_iter(evals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)))?;
     for r in rows {
-        let (el, wall, kind, src, payload) = r?;
-        out.push(TimelineRow { elapsed: el, wall, is_metric: false, name: kind, source: src, payload, ..Default::default() });
+        let (el, wall, kind, src, payload, id) = r?;
+        out.push(TimelineRow { id, elapsed: el, wall, is_metric: false, name: kind, source: src, payload, ..Default::default() });
     }
     // Total order: ties on elapsed_ns must not depend on SQLite row order,
     // or --limit would cut them arbitrarily.
-    out.sort_by(|a, b| a.elapsed.cmp(&b.elapsed).then(a.wall.cmp(&b.wall)).then(b.is_metric.cmp(&a.is_metric)).then(a.name.cmp(&b.name)));
+    out.sort_by(|a, b| a.elapsed.cmp(&b.elapsed).then(a.wall.cmp(&b.wall)).then(b.is_metric.cmp(&a.is_metric)).then(a.name.cmp(&b.name)).then(a.id.cmp(&b.id)));
     Ok(out)
 }
 fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter, out: &mut impl Write) -> CmdResult {
@@ -1212,7 +1218,7 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
         outln!(out, "{}", if json { "[]" } else { "no sessions" });
         return Ok(());
     }
-    let rows = load_timeline(&conn, session, limit, filter)?;
+    let rows = load_timeline(&conn, session, limit, false, filter)?;
     if rows.len() > limit {
         eprintln!("note: timeline truncated at {limit} rows; raise --limit to see more");
     }

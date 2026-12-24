@@ -5,7 +5,7 @@
 use crate::{cpu_totals, fmt_time, latest_session, load_timeline, now_ns, open_db_readonly, peak_rates, ProcCpu, TimelineFilter, TimelineRow};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -71,6 +71,16 @@ fn poll_readable(ms: i32) -> bool {
     // HUP/ERR too: on terminal hangup poll wakes without POLLIN, and ignoring
     // it would spin forever instead of reading EOF and exiting.
     unsafe { libc::poll(&mut pfd, 1, ms) == 1 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 }
+}
+
+/// One read(2) from stdin. Not std's Stdin: its internal buffer can swallow
+/// input that poll() then no longer reports, leaving keys stuck until the next
+/// one is pressed. Ok(None) means interrupted by a signal, Ok(Some(0)) is EOF.
+fn read_stdin(buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+    let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+    if n >= 0 { return Ok(Some(n as usize)); }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::Interrupted { Ok(None) } else { Err(e) }
 }
 
 // ---------- keys ----------
@@ -204,11 +214,12 @@ impl InputParser {
                         Some('B') => Key::Down,
                         Some('H') => Key::Home,
                         Some('F') => Key::End,
-                        Some('~') => match s.as_str() {
-                            "5~" | "1;5~" => Key::PageUp,
-                            "6~" | "1;6~" => Key::PageDown,
-                            "1~" | "7~" => Key::Home,
-                            "4~" | "8~" => Key::End,
+                        // "5~", or "5;2~" with a modifier.
+                        Some('~') => match s.trim_end_matches('~').split(';').next().unwrap_or("") {
+                            "5" => Key::PageUp,
+                            "6" => Key::PageDown,
+                            "1" | "7" => Key::Home,
+                            "4" | "8" => Key::End,
                             _ => Key::Other,
                         },
                         _ => Key::Other,
@@ -530,25 +541,37 @@ struct Loaded {
     row_text: Vec<Option<String>>, // formatted row text, filled lazily and dropped on reload
     truncated: bool,
 }
+/// Rows held in memory. About 10 minutes of a busy desktop.
+const MAX_ROWS: usize = 50_000;
+/// At most MAX_ROWS rows, and whether more exist. The newest ones, because the
+/// end of a session is where a freeze or crash is; with --since, the first ones
+/// from there.
+fn load_window(conn: &Connection, session: i64, filter: &TimelineFilter) -> Result<(Vec<TimelineRow>, bool), Box<dyn std::error::Error>> {
+    let newest = filter.since_ns.is_none();
+    let mut rows = load_timeline(conn, session, MAX_ROWS, newest, filter)?;
+    let excess = rows.len().saturating_sub(MAX_ROWS);
+    if newest { rows.drain(..excess); } else { rows.truncate(MAX_ROWS); }
+    Ok((rows, excess > 0))
+}
+/// Identity of a row that survives a reload, unlike its index.
+type RowKey = (bool, i64);
+fn row_key(r: &TimelineRow) -> RowKey { (r.is_metric, r.id) }
 fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
     let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), row_text: Vec::new(), truncated: false };
     let session = latest_session(conn, session_want)?;
     if session == 0 { return Ok(empty()); }
     // A failed lookup must not render an unknown session as "live".
     let session_open = conn.query_row("SELECT ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| r.get::<_, Option<i64>>(0)).map(|r| r.is_none()).unwrap_or(false);
-    // Fetch one extra row: exactly 50_000 rows is not truncation.
-    let mut rows = load_timeline(conn, session, 50_001, filter)?;
-    let truncated = rows.len() > 50_000;
-    rows.truncate(50_000);
-    // Summary always covers the whole session, not the filtered view. With no
-    // filter active the rows are identical, so reuse them instead of loading
-    // 50k rows a second time on every auto-refresh.
+    let (rows, truncated) = load_window(conn, session, filter)?;
+    // The summary covers all metrics of the loaded time window, not just what
+    // --metric/--kind let through. Without those the rows are the same, so they
+    // are not loaded a second time on every auto-refresh.
     // One CPU pass feeds peak, buckets and severity maps.
-    let (summary, sev_maps) = if *filter == TimelineFilter::default() {
+    let (summary, sev_maps) = if filter.metric.is_none() && filter.kind.is_none() {
         let cpu = cpu_series(&rows);
         (summarize_with_cpu(&rows, &cpu), severity_maps_with_cpu(&rows, &cpu))
     } else {
-        let summary_rows = load_timeline(conn, session, 50_000, &TimelineFilter::default())?;
+        let (summary_rows, _) = load_window(conn, session, &TimelineFilter { metric: None, kind: None, ..filter.clone() })?;
         let cpu = cpu_series(&summary_rows);
         (summarize_with_cpu(&summary_rows, &cpu), severity_maps_with_cpu(&summary_rows, &cpu)) // cached: rebuild per frame would cap animation fps
     };
@@ -609,15 +632,33 @@ struct App {
     palette_query: String,
     palette_index: usize,
     mouse_down: bool,
-    bookmarks: std::collections::HashSet<usize>,
+    bookmarks: std::collections::HashSet<RowKey>,
+    view_stale: bool,        // filter text changed: rebuild the view before using it
+    refresh_requested: bool, // reload on the next loop pass
 }
+/// Longest filter kept; more than any row could match anyway.
+const MAX_FILTER_CHARS: usize = 256;
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None, view_stale: false, refresh_requested: false };
         a.rebuild_view();
         a
     }
+    /// Apply a pending filter change. Typing only marks the view stale, so a
+    /// pasted line costs one rebuild instead of one per character (each scans
+    /// up to 50k rows).
+    fn sync_view(&mut self) {
+        if self.view_stale { self.rebuild_view(); }
+    }
     fn rebuild_view(&mut self) {
+        let keep = self.selected_row().map(row_key);
+        self.rebuild_view_on(keep);
+    }
+    /// Recompute the visible rows and keep the cursor on row `keep`, at the same
+    /// height on screen, if it is still among them.
+    fn rebuild_view_on(&mut self, keep: Option<RowKey>) {
+        self.view_stale = false;
+        let offset = self.selected.saturating_sub(self.scroll);
         let needle = self.filter_text.to_lowercase();
         if !needle.is_empty() && self.loaded.hay.is_none() {
             // First real filter: build the lowercase haystack now, in one buffer.
@@ -638,6 +679,10 @@ impl App {
                 let vb = self.loaded.rows[b].value.unwrap_or(f64::NEG_INFINITY);
                 vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal).then(self.loaded.rows[a].elapsed.cmp(&self.loaded.rows[b].elapsed))
             }),
+        }
+        if let Some(pos) = keep.and_then(|k| self.view.iter().position(|&i| row_key(&self.loaded.rows[i]) == k)) {
+            self.selected = pos;
+            self.scroll = pos.saturating_sub(offset);
         }
         if self.selected >= self.view.len() { self.selected = self.view.len().saturating_sub(1); }
         self.clamp_scroll(usize::MAX);
@@ -665,9 +710,9 @@ impl App {
         self.last_refresh = Instant::now();
         match load(conn, session_want, filter) {
             Ok(l) => {
-                if l.session != self.loaded.session { self.bookmarks.clear(); } // indices are per-session
+                let keep = self.selected_row().map(row_key); // before the rows it points into are replaced
                 self.loaded = l;
-                self.rebuild_view();
+                self.rebuild_view_on(keep);
                 if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; }
                 self.status = format!("refreshed {}", fmt_time(now_ns()));
                 self.last_refresh = Instant::now();
@@ -681,18 +726,20 @@ impl App {
         self.rebuild_view();
     }
     fn toggle_bookmark(&mut self) {
-        if let Some(&ri) = self.view.get(self.selected) {
-            if self.bookmarks.contains(&ri) { self.bookmarks.remove(&ri); self.status = "bookmark removed".into(); }
-            else { self.bookmarks.insert(ri); self.status = "bookmark ◆ set".into(); }
+        if let Some(key) = self.selected_row().map(row_key) {
+            if self.bookmarks.remove(&key) { self.status = "bookmark removed".into(); }
+            else { self.bookmarks.insert(key); self.status = "bookmark ◆ set".into(); }
         }
     }
     fn jump_bookmark(&mut self, forward: bool) {
         if self.bookmarks.is_empty() { self.status = "no bookmarks".into(); return; }
         let cur = self.view.get(self.selected).copied().unwrap_or(0);
+        // Bookmarked rows among the loaded ones, in time order; wraps around.
+        let marked: Vec<usize> = self.loaded.rows.iter().enumerate().filter(|(_, r)| self.bookmarks.contains(&row_key(r))).map(|(i, _)| i).collect();
         let target = if forward {
-            self.bookmarks.iter().filter(|&&b| b > cur).min().copied().or_else(|| self.bookmarks.iter().min().copied())
+            marked.iter().find(|&&b| b > cur).or(marked.first()).copied()
         } else {
-            self.bookmarks.iter().filter(|&&b| b < cur).max().copied().or_else(|| self.bookmarks.iter().max().copied())
+            marked.iter().rev().find(|&&b| b < cur).or(marked.last()).copied()
         };
         if let Some(ri) = target {
             if let Some(pos) = self.view.iter().position(|&i| i == ri) { self.selected = pos; }
@@ -710,7 +757,7 @@ impl App {
             "quit" => return true,
             "top" => { self.selected = 0; self.scroll = 0; }
             "bottom" => { self.selected = self.view.len().saturating_sub(1); }
-            "refresh" => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
+            "refresh" => self.refresh_requested = true,
             "auto" => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
             "follow" => { self.follow = !self.follow; self.status = format!("follow {}", if self.follow { "on" } else { "off" }); if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; } }
             "sort" => self.cycle_sort(),
@@ -835,6 +882,7 @@ impl App {
     }
     fn handle_key(&mut self, k: Key) -> bool {
         // returns true to quit
+        if self.mode != Mode::FilterInput { self.sync_view(); } // the keys below index into the view
         if let Key::Mouse { code, x, y, release } = k {
             if self.mode != Mode::FilterInput { self.handle_mouse(code, x, y, release); }
             return false;
@@ -842,10 +890,14 @@ impl App {
         match self.mode {
             Mode::FilterInput => match k {
                 Key::Enter => { self.mode = Mode::Normal; }
-                Key::Esc => { self.filter_text = self.filter_before.clone(); self.mode = Mode::Normal; self.rebuild_view(); }
-                Key::Backspace => { self.filter_draft.pop(); self.filter_text = self.filter_draft.clone(); self.rebuild_view(); }
+                Key::Esc => { self.filter_text = self.filter_before.clone(); self.mode = Mode::Normal; self.view_stale = true; }
+                Key::Backspace => { self.filter_draft.pop(); self.filter_text = self.filter_draft.clone(); self.view_stale = true; }
                 Key::CtrlC => return true,
-                Key::Char(c) => { self.filter_draft.push(c); self.filter_text = self.filter_draft.clone(); self.rebuild_view(); }
+                Key::Char(c) if self.filter_draft.chars().count() < MAX_FILTER_CHARS => {
+                    self.filter_draft.push(c);
+                    self.filter_text = self.filter_draft.clone();
+                    self.view_stale = true;
+                }
                 _ => {}
             },
             Mode::Palette => match k {
@@ -919,7 +971,7 @@ impl App {
                     Key::Char('o') => self.cycle_sort(),
                     Key::Char('f') => { self.follow = !self.follow; self.status = format!("follow {}", if self.follow { "on" } else { "off" }); if self.follow && !self.view.is_empty() { self.selected = self.view.len() - 1; } }
                     Key::Char('A') => { self.auto_refresh = !self.auto_refresh; self.status = format!("auto-refresh {}", if self.auto_refresh { "on (2s)" } else { "off" }); }
-                    Key::Char('r') => { self.status = "refresh requested".into(); self.last_refresh = Instant::now() - Duration::from_secs(10); }
+                    Key::Char('r') => self.refresh_requested = true,
                     Key::Char('b') => self.toggle_bookmark(),
                     Key::Char('n') => self.jump_bookmark(true),
                     Key::Char('N') => self.jump_bookmark(false),
@@ -1023,7 +1075,8 @@ const HELP_LINES: &[&str] = &[
     "  r                      refresh now        A   auto-refresh 2s (toggle)",
     "  ?                      this help          q / Esc / Ctrl-C   quit",
     "",
-    "--since/--until/--metric/--kind CLI filters apply at load; lists cap at 50000 rows.",
+    "At most 50000 rows are loaded, about 10 minutes: the newest ones, or from --since on.",
+    "To see an earlier part, start with: echest tui --since SECONDS --until SECONDS",
 ];
 /// Family SGR escapes, built once per frame instead of once per visible row.
 struct FamilyColors {
@@ -1185,7 +1238,7 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     let text_w = if need_bar { w.saturating_sub(1) } else { w };
     let thumb_len = if need_bar { (h * h / app.view.len()).max(1) } else { 0 };
     let thumb_start = if need_bar { app.scroll * h / app.view.len() } else { 0 };
-    let needle = app.filter_text.to_ascii_lowercase();
+    let needle = app.filter_text.to_lowercase(); // same folding as rebuild_view
     let fams = FamilyColors::new(&theme);
     let mut scratch = HighlightScratch::default();
     let mut plain = String::new();
@@ -1199,7 +1252,7 @@ fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
         }
         let r = &app.loaded.rows[ri];
         let rtext = app.loaded.row_text.get(ri).and_then(|t| t.as_deref()).unwrap_or("");
-        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&ri) { "◆" } else { " " };
+        let marker = if vi == app.selected { "▶" } else if app.bookmarks.contains(&row_key(r)) { "◆" } else { " " };
         plain.clear();
         {
             use std::fmt::Write as _;
@@ -1513,6 +1566,7 @@ fn render_globe(app: &mut App, w: usize, h: usize) -> Vec<String> {
     lines
 }
 fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
+    app.sync_view();
     app.frame_count += 1;
     let theme = *app.theme();
     let live = app.loaded.session_open;
@@ -1521,7 +1575,7 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
     let dot = if live { PULSE[((app.frame_count / 2) % 8) as usize] } else { "○" };
     let header_plain = trunc(&format!("▟█▛ ECHEST session={} {dot} {} · rows={}/{} · {}s{}",
         app.loaded.session, if live { "live" } else { "ended" }, app.view.len(), app.loaded.rows.len(),
-        app.loaded.summary.duration_s as i64, if app.loaded.truncated { " · capped@50k" } else { "" }), width);
+        app.loaded.summary.duration_s as i64, if app.loaded.truncated { format!(" · only +{}s..+{}s loaded, see ?", app.loaded.rows.first().map_or(0, |r| r.elapsed / 1_000_000_000), app.loaded.rows.last().map_or(0, |r| r.elapsed / 1_000_000_000)) } else { String::new() }), width);
     let mut lines: Vec<String> = vec![gradient_text(&header_plain, width, (app.frame_count / 2) as usize, &theme)];
     let body_h = height.saturating_sub(3).max(1);
     if app.mode == Mode::Palette {
@@ -1628,32 +1682,51 @@ fn diff_frame(prev: &mut Vec<String>, lines: Vec<String>) -> String {
     out
 }
 
+/// Changes whenever another connection commits; None if it cannot be read.
+fn data_version(conn: &Connection) -> Option<i64> { conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok() }
+fn is_quit_key(k: &Key) -> bool { matches!(k, Key::Char('q') | Key::CtrlC | Key::Esc) }
+/// The event loop: draw when something changed, then wait for input until the
+/// next frame is due. Everything runs on this one thread.
 pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) -> Result<(), Box<dyn std::error::Error>> {
     crate::install_signals();
     let conn = open_db_readonly(path)?;
     let loaded = load(&conn, session_want, filter)?;
     let _guard = RawGuard::enable()?;
     let mut app = App::new(loaded);
-    let mut stdin = std::io::stdin();
     let mut parser = InputParser::new();
     let mut last_render = Instant::now() - Duration::from_secs(2);
     let mut last_clock = Instant::now();
     let mut prev_lines: Vec<String> = Vec::new();
     let mut dirty = true; // input-seen (or clock tick): render next loop pass
+    let mut last_size = (0, 0);
+    let mut db_version = data_version(&conn);
     loop {
         if STOP.load(Ordering::SeqCst) { break; }
         let (w, h) = term_size();
+        if (w, h) != last_size {
+            // The terminal reflowed or was cleared: nothing on it can be reused,
+            // even if the new frame has the same lines.
+            last_size = (w, h);
+            prev_lines.clear();
+            dirty = true;
+        }
         if w < 40 || h < 10 {
             let mut so = std::io::stdout();
             let _ = write!(so, "\x1b[H\x1b[2JTerminal too small ({}x{}), need at least 40x10. Resize or press q.\x1b[K", w, h);
             let _ = so.flush();
             if poll_readable(200) {
                 let mut buf = [0u8; 64];
-                if let Ok(n) = stdin.read(&mut buf) {
-                    // Reuse the stateful parser: a key split across reads must not be mangled.
-                    if n == 0 || parser.feed(&buf[..n]).iter().any(|k| *k == Key::Char('q') || *k == Key::CtrlC || *k == Key::Esc) { break; }
-                }
+                // Reuse the stateful parser: a key split across reads must not be mangled.
+                let keys = match read_stdin(&mut buf) {
+                    Ok(None) => Vec::new(),
+                    // EOF or a dead terminal. poll() reports it at once every
+                    // time, so going on would spin at 100% CPU.
+                    Ok(Some(0)) | Err(_) => break,
+                    Ok(Some(n)) => parser.feed(&buf[..n]),
+                };
+                if keys.iter().any(is_quit_key) { break; }
             }
+            if parser.flush_expired(Instant::now()).iter().any(is_quit_key) { break; }
             continue;
         }
         let animating = app.globe_open && app.globe_auto;
@@ -1690,9 +1763,10 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
         } else { 100 };
         if poll_readable(poll_ms) {
             let mut buf = [0u8; 4096];
-            match stdin.read(&mut buf) {
-                Ok(0) => break, // EOF (pty closed)
-                Ok(n) => {
+            match read_stdin(&mut buf) {
+                Ok(None) => {}
+                Ok(Some(0)) => break, // EOF (pty closed)
+                Ok(Some(n)) => {
                     for k in parser.feed(&buf[..n]) {
                         dirty = true;
                         if app.handle_key(k) { quit = true; break; }
@@ -1706,9 +1780,16 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
             if app.handle_key(k) { quit = true; break; }
         }
         if quit || STOP.load(Ordering::SeqCst) { break; }
-        if (app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2)) || app.status == "refresh requested" {
-            app.reload(&conn, session_want, filter);
-            dirty = true;
+        if (app.auto_refresh && app.last_refresh.elapsed() >= Duration::from_secs(2)) || app.refresh_requested {
+            // Loading 50k rows takes a moment and blocks the screen, so only do
+            // it when the recorder has written something since.
+            let v = data_version(&conn);
+            if v != db_version || app.refresh_requested {
+                app.refresh_requested = false;
+                app.reload(&conn, session_want, filter);
+                db_version = v;
+                dirty = true;
+            }
         }
     }
     Ok(())
@@ -1718,7 +1799,7 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
 mod tests {
     use super::*;
     fn mrow(elapsed: i64, name: &str, value: f64) -> TimelineRow {
-        TimelineRow { elapsed, wall: elapsed, is_metric: true, name: name.into(), value: Some(value), quality: "ok".into(), labels: String::new(), source: String::new(), payload: String::new() }
+        TimelineRow { id: elapsed, elapsed, wall: elapsed, is_metric: true, name: name.into(), value: Some(value), quality: "ok".into(), labels: String::new(), source: String::new(), payload: String::new() }
     }
     #[test]
     fn parse_plain_and_ctrl() {
@@ -1782,6 +1863,62 @@ mod tests {
         assert_eq!(parse_keys(b"\x1b[<0;3;2m"), vec![Key::Mouse { code: 0, x: 3, y: 2, release: true }]);
         assert_eq!(parse_keys(b"\x1b[1;5A"), vec![Key::Up]); // ctrl+up
         assert_eq!(parse_keys(b"\x1bOA"), vec![Key::Up]); // SS3 arrow
+        assert_eq!(parse_keys(b"\x1b[5;2~\x1b[6;5~"), vec![Key::PageUp, Key::PageDown]); // shift/ctrl + page
+        assert_eq!(parse_keys(b"\x1b[3~"), vec![Key::Other]); // delete
+    }
+    fn app_with(rows: Vec<TimelineRow>) -> App {
+        let row_text = vec![None; rows.len()];
+        App::new(Loaded { session: 1, session_open: false, summary: summarize(&rows), rows, hay: None, sev: Vec::new(), row_text, truncated: false })
+    }
+    #[test]
+    fn pasted_filter_rebuilds_once_and_is_bounded() {
+        let mut app = app_with(vec![mrow(0, "cpu.user_ticks", 1.0), mrow(1, "mem.total_bytes", 2.0)]);
+        app.handle_key(Key::Char('/'));
+        for c in "mem".chars() { app.handle_key(Key::Char(c)); }
+        assert_eq!(app.view.len(), 2, "typing must not rebuild per character");
+        build_lines(&mut app, 100, 30);
+        assert_eq!(app.view, vec![1], "the next frame shows the filtered rows");
+        for _ in 0..5000 { app.handle_key(Key::Char('x')); }
+        assert!(app.filter_text.chars().count() <= MAX_FILTER_CHARS);
+        app.handle_key(Key::Esc);
+        app.handle_key(Key::End); // indexes the view: must be in sync again
+        assert_eq!((app.view.len(), app.selected), (2, 1));
+    }
+    #[test]
+    fn cursor_and_bookmarks_follow_their_row() {
+        let rows = |r: std::ops::Range<i64>| r.map(|i| mrow(i, if i % 2 == 0 { "cpu.user_ticks" } else { "mem.total_bytes" }, i as f64)).collect::<Vec<_>>();
+        let mut app = app_with(rows(0..100));
+        app.selected = 40;
+        app.toggle_bookmark();
+        app.filter_text = "cpu".into();
+        app.rebuild_view();
+        assert_eq!(app.selected_row().unwrap().id, 40, "filtering keeps the cursor on its row");
+        // A refresh slides the window: every index shifts by 30.
+        let keep = app.selected_row().map(row_key);
+        app.loaded = app_with(rows(30..130)).loaded;
+        app.rebuild_view_on(keep);
+        assert_eq!(app.selected_row().unwrap().id, 40, "a refresh keeps the cursor on its row");
+        app.selected = 0;
+        app.jump_bookmark(true);
+        assert_eq!(app.selected_row().unwrap().id, 40, "so does the bookmark");
+    }
+    #[test]
+    fn long_sessions_load_the_newest_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::SCHEMA_V1).unwrap();
+        conn.execute_batch("INSERT INTO sessions(id,started_at_unix_ns,schema_version) VALUES(1,0,1);
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<59999)
+            INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value) SELECT 1,i*1000000000,0,'x',i FROM n;
+            INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source) VALUES(1,5,0,'early','t'),(1,59999000000000,0,'late','t');").unwrap();
+        let sec = |r: &TimelineRow| r.elapsed / 1_000_000_000;
+        let (rows, cut) = load_window(&conn, 1, &TimelineFilter::default()).unwrap();
+        assert!(cut && rows.len() == MAX_ROWS);
+        assert_eq!((sec(&rows[0]), rows.last().unwrap().name.as_str()), (10_001, "late"));
+        assert!(rows.windows(2).all(|w| w[0].elapsed <= w[1].elapsed));
+        let (rows, cut) = load_window(&conn, 1, &TimelineFilter { since_ns: Some(100_000_000_000), ..Default::default() }).unwrap();
+        assert!(cut && sec(&rows[0]) == 100 && sec(rows.last().unwrap()) == 50_099);
+        let (rows, cut) = load_window(&conn, 1, &TimelineFilter { since_ns: Some(0), until_ns: Some(9_000_000_000), ..Default::default() }).unwrap();
+        assert!(!cut && rows.len() == 11, "10 metrics and the early event");
     }
     #[test]
     fn sort_modes_reorder() {
