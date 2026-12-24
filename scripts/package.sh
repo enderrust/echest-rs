@@ -9,8 +9,9 @@ cargo build --release --locked
 rm -rf "$OUT" "$OUT.tar.gz" "$OUT.tar.gz.sha256"
 mkdir -p "$OUT"
 cp target/release/echest LICENSE README.md "$OUT/"
-mkdir -p "$OUT/contrib"
+mkdir -p "$OUT/contrib" "$OUT/docs"
 cp contrib/echest.service "$OUT/contrib/"
+cp docs/install.md "$OUT/docs/"
 # Deterministic tar: sorted names, epoch mtimes, zero owners. These flags are
 # GNU tar (Linux, or gtar on macOS); BSD tar does not support them.
 tar --sort=name --mtime='1970-01-01 00:00:00 UTC' --owner=0 --group=0 --numeric-owner \
