@@ -2,16 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
-use crate::db::readings_sql;
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::db::series_ids;
+use rusqlite::{Connection, OptionalExtension};
 use crate::parse::CPU_METRICS;
 
 /// Counter value nearest to `at` (not after it when `before`, else not before).
 fn counter_at(conn: &Connection, session: i64, metric: &str, at: i64, before: bool) -> Option<f64> {
-    let (op, ord) = if before { ("<=", "DESC") } else { (">=", "ASC") };
-    conn.query_row(
-        &format!("{} {ord} LIMIT 1", readings_sql("s.value", "metric=?2", &format!("AND s.elapsed_ns{op}?3"))),
-        params![session, metric, at], |r| r.get(0)).optional().ok().flatten()
+    // System-wide counters have one series. Without it there is nothing to find,
+    // and looking anyway would read the rest of the session.
+    let id = *series_ids(conn, session, metric).ok()?.first()?;
+    let sql = if before { "SELECT value FROM samples WHERE session_id=?1 AND series_id=?2 AND elapsed_ns<=?3 AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1" }
+        else { "SELECT value FROM samples WHERE session_id=?1 AND series_id=?2 AND elapsed_ns>=?3 AND value IS NOT NULL ORDER BY elapsed_ns LIMIT 1" };
+    conn.prepare_cached(sql).ok()?.query_row([session, id, at], |r| r.get(0)).optional().ok().flatten()
 }
 /// Delta of a cumulative counter across [from, to]: the increase that happened
 /// during a stall is still readable afterwards, even though nothing sampled it.

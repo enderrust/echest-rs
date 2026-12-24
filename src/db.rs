@@ -197,6 +197,42 @@ impl Session {
         Ok(id)
     }
 }
+/// Ids of the series measuring `metric`: one per label set, none if the session
+/// never recorded it.
+pub fn series_ids(conn: &Connection, session: i64, metric: &str) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached("SELECT id FROM series WHERE session_id=?1 AND metric=?2 ORDER BY id")?
+        .query_map(params![session, metric], |r| r.get(0))?.collect()
+}
+/// Walks a session second by second, looking up single series.
+///
+/// Samples are clustered by time, about 80 per second. Reading all of them to
+/// find one or two series wastes most of the work; two index seeks per second
+/// skip the rest. For more than a handful of series a plain scan is faster.
+pub struct TickWalk<'c> {
+    next: rusqlite::CachedStatement<'c>,
+    get: rusqlite::CachedStatement<'c>,
+    session: i64,
+}
+impl<'c> TickWalk<'c> {
+    /// Forward in time, or backward with `newest_first`.
+    pub fn new(conn: &'c Connection, session: i64, newest_first: bool) -> rusqlite::Result<Self> {
+        let (op, order) = if newest_first { ("<", "DESC") } else { (">", "ASC") };
+        Ok(Self {
+            next: conn.prepare_cached(&format!("SELECT elapsed_ns FROM samples WHERE session_id=?1 AND elapsed_ns{op}?2 ORDER BY elapsed_ns {order} LIMIT 1"))?,
+            get: conn.prepare_cached("SELECT value,wall_shift_ms FROM samples WHERE session_id=?1 AND elapsed_ns=?2 AND series_id=?3")?,
+            session,
+        })
+    }
+    /// The first moment after `at` with any reading.
+    pub fn next(&mut self, at: i64) -> rusqlite::Result<Option<i64>> {
+        self.next.query_row([self.session, at], |r| r.get(0)).optional()
+    }
+    /// (value, wall_shift_ms) of a series at exactly `at`; the value is None
+    /// when the reading failed.
+    pub fn get(&mut self, at: i64, series: i64) -> rusqlite::Result<Option<(Option<f64>, i64)>> {
+        self.get.query_row([self.session, at, series], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+}
 /// SELECT over the readings of session ?1, in time order (append DESC to
 /// reverse). `metric` is a condition on the metric name; `s` is samples, `n`
 /// series. Resolving the names first makes this one walk over the session with
