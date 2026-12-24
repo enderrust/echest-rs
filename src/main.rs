@@ -1478,14 +1478,15 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         tx.execute("DELETE FROM sessions WHERE id=?1", params![oldest])?;
         tx.commit()?;
         pruned += 1;
-        // Estimate the post-VACUUM size: live pages + WAL. This is what stops
-        // the loop before it deletes every session just because the file has
-        // not shrunk yet.
+        // Estimate the post-VACUUM size from the live pages: the file has not
+        // shrunk yet. The WAL is left out on purpose. It holds the pages these
+        // deletes just rewrote and is truncated below, so counting it made the
+        // loop delete sessions that would have fit.
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-        let estimate = (page_count - free).max(0) * page_size + file_size(&wal) as i64;
-        if estimate <= max_bytes as i64 { break; }
+        let estimate = (page_count - free).max(0) * page_size;
+        if estimate as u64 <= max_bytes { break; }
     }
     if pruned > 0 {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -1874,6 +1875,26 @@ mod tests {
         let vm = parse_vmstat("pswpin 10\npswpout 4\noom_kill 1\nnr_free_pages 99\n");
         assert_eq!(vm.len(), 3);
         assert!(vm.iter().any(|o| matches!(o, Obs::Metric { metric, value: Some(v), .. } if metric.as_ref()=="vm.oom_kill" && *v==1.0)));
+    }
+    #[test]
+    fn size_cap_deletes_no_more_than_needed() {
+        let dir = std::env::temp_dir().join(format!("echest-prunesize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("a.db");
+        let mut conn = open_db(&db).unwrap();
+        // Ten equal sessions, about 1 MB each.
+        for s in 1..=10i64 {
+            conn.execute("INSERT INTO sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version) VALUES(?1,0,1,1)", params![s]).unwrap();
+            let rows: Vec<(i64, Obs)> = (0..5000).map(|i| (i, ml("disk.read_bytes", i as f64, "bytes", format!("dev=disk{i}")))).collect();
+            insert_batch(&mut conn, s, &rows, None).unwrap();
+        }
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        let full = std::fs::metadata(&db).unwrap().len();
+        let pruned = prune_to_size(&mut conn, &db, full * 75 / 100).unwrap();
+        assert_eq!(pruned, 3, "a 75% cap needs three of ten equal sessions gone");
+        assert!(std::fs::metadata(&db).unwrap().len() <= full * 75 / 100);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn meminfo_bytes() {
