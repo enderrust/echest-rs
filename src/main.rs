@@ -8,8 +8,10 @@ mod tui;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -526,12 +528,10 @@ fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync:
 /// None when neither XDG_DATA_HOME nor HOME gives an absolute base: a relative
 /// DB path would silently record into the current directory.
 fn default_db() -> Option<PathBuf> {
-    let base = match std::env::var("XDG_DATA_HOME") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => PathBuf::from(std::env::var("HOME").ok()?).join(".local/share"),
-    };
-    if base.as_os_str().is_empty() || !base.is_absolute() { return None; }
-    Some(base.join("echest").join("echest.db"))
+    // The XDG spec says to ignore an empty or relative XDG_DATA_HOME.
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    base.is_absolute().then(|| base.join("echest").join("echest.db"))
 }
 fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -837,7 +837,9 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let mut pending: Vec<(i64, Obs)> = Vec::new();
     let mut last_flush = Instant::now();
     let mut retention_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    let deadline = seconds.map(|s| origin + Duration::from_secs(s));
+    // checked_add: a huge --seconds overflows Instant and would panic. No
+    // deadline is the honest reading of "longer than the clock can count".
+    let deadline = seconds.and_then(|s| origin.checked_add(Duration::from_secs(s)));
     println!("recording session={session} db={} (Ctrl-C to stop; echest --help for commands)", db_path.display());
 
     while !STOP.load(Ordering::SeqCst) {
@@ -1531,10 +1533,9 @@ fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
 /// Percent-encode a path into a SQLite URI (`file:...?mode=ro`). Only
 /// unreserved characters and '/' stay literal; everything else (space, '?',
 /// '#', '%', non-ASCII bytes) is escaped so a path can never inject options.
-fn sqlite_uri(path: &Path, mode: &str) -> Option<String> {
-    let s = path.to_str()?;
+fn sqlite_uri(path: &Path, mode: &str) -> String {
     let mut u = String::from("file:");
-    for b in s.bytes() {
+    for &b in path.as_os_str().as_bytes() {
         match b {
             b'/' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => u.push(b as char),
             _ => u.push_str(&format!("%{b:02X}")),
@@ -1542,7 +1543,7 @@ fn sqlite_uri(path: &Path, mode: &str) -> Option<String> {
     }
     u.push_str("?mode=");
     u.push_str(mode);
-    Some(u)
+    u
 }
 fn cleanup_tmp(tmp: &Path, e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
     let _ = std::fs::remove_file(tmp);
@@ -1578,7 +1579,7 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
         let dest = Connection::open_with_flags(&tmp, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
         dest.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE;")?;
         dest.execute_batch(SCHEMA_V1)?;
-        let src_uri = sqlite_uri(path, "ro").ok_or("database path is not valid UTF-8")?;
+        let src_uri = sqlite_uri(path, "ro");
         let src_uri = src_uri.replace('\'', "''"); // SQL string escaping
         dest.execute_batch(&format!("ATTACH DATABASE '{src_uri}' AS src;"))?;
         let copy = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -1666,6 +1667,16 @@ fn opt(args: &[String], name: &str) -> Option<String> {
     }
     args.iter().find_map(|a| a.strip_prefix(&eq).map(|v| v.to_string()))
 }
+/// Like `opt`, but from the raw arguments: a path may be any bytes, not just UTF-8.
+/// `raw` and the lossy strings `validate_args` checked have the same positions.
+fn opt_path(raw: &[OsString], name: &str) -> Option<PathBuf> {
+    let eq = format!("{name}=");
+    for w in raw.windows(2) {
+        let flag_like = w[1].as_bytes().starts_with(b"-") && w[1].len() > 1;
+        if w[0] == name && !flag_like { return Some(PathBuf::from(&w[1])); }
+    }
+    raw.iter().find_map(|a| a.as_bytes().strip_prefix(eq.as_bytes()).map(|v| PathBuf::from(OsStr::from_bytes(v))))
+}
 fn opt_parsed<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     opt(args, name).map(|s| s.parse().ok().unwrap_or_else(|| usage_err(&format!("invalid value for {name}: {s:?}"))))
 }
@@ -1686,7 +1697,10 @@ fn required_keep_sessions(args: &[String]) -> i64 {
 }
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } // die quietly when piped to `head`, like standard tools
-    let mut args: Vec<String> = std::env::args().collect();
+    // env::args() panics on non-UTF-8. Flags are compared as lossy strings;
+    // paths are read from the raw arguments.
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    let mut args: Vec<String> = raw.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     // --help/-h anywhere (incl. after a subcommand) shows usage; `help` works as first arg too.
     if args.len() >= 2 && (args[1] == "help" || args.iter().skip(1).any(|a| a == "--help" || a == "-h")) {
         print_usage(false);
@@ -1697,7 +1711,7 @@ fn main() {
     if args.len() < 2 || args[1].starts_with('-') {
         args.insert(1, "record".to_string());
     }
-    let db = match opt(&args, "--db").map(PathBuf::from).or_else(default_db) {
+    let db = match opt_path(&raw, "--db").or_else(default_db) {
         Some(p) => p,
         None => { eprintln!("error: HOME is unset and --db was not given"); std::process::exit(2); }
     };
@@ -1728,7 +1742,7 @@ fn main() {
             let filter = TimelineFilter { since_ns: secs("--since"), until_ns: secs("--until"), metric: opt(&args, "--metric"), kind: opt(&args, "--kind") };
             tui::cmd_tui(&db, session, &filter)
         }
-        "export" => { validate_args(&args, &["db", "session", "out"]); cmd_export(&db, session, opt(&args, "--out").map(PathBuf::from)) }
+        "export" => { validate_args(&args, &["db", "session", "out"]); cmd_export(&db, session, opt_path(&raw, "--out")) }
         _ => usage_err(&format!("unknown command {}", args[1])),
     };
     if let Err(e) = res { eprintln!("error: {e}"); std::process::exit(1); }
@@ -1846,8 +1860,8 @@ mod tests {
     }
     #[test]
     fn sqlite_uri_escapes_path() {
-        assert_eq!(sqlite_uri(Path::new("/tmp/a b?#.db"), "ro").unwrap(), "file:/tmp/a%20b%3F%23.db?mode=ro");
-        assert_eq!(sqlite_uri(Path::new("/data/echest.db"), "ro").unwrap(), "file:/data/echest.db?mode=ro");
+        assert_eq!(sqlite_uri(Path::new("/tmp/a b?#.db"), "ro"), "file:/tmp/a%20b%3F%23.db?mode=ro");
+        assert_eq!(sqlite_uri(Path::new("/data/echest.db"), "ro"), "file:/data/echest.db?mode=ro");
     }
     #[test]
     fn psi_loadavg_vmstat_parsers() {

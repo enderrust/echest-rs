@@ -587,3 +587,28 @@ fn json_rows(s: &str) -> Vec<String> {
 fn elapsed_ns(row: &str) -> i64 {
     row.split("\"elapsed_ns\":").nth(1).and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()).and_then(|v| v.parse().ok()).unwrap_or(-1)
 }
+#[test]
+fn huge_seconds_records_without_a_deadline() {
+    let db = tmp("hugeseconds");
+    let mut child = common::ChildGuard::new(Command::new(bin()).args(["record", "--db", &db, "--seconds", "18446744073709551615"])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM); }
+    assert!(child.wait().unwrap().success(), "must run until stopped, not panic on Instant overflow");
+}
+#[test]
+fn non_utf8_paths_work() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut raw = tmp("nonutf8").into_bytes();
+    raw.extend(b"-\xff.db");
+    let db = std::ffi::OsString::from_vec(raw.clone());
+    raw.extend(b".export");
+    let out_path = std::ffi::OsString::from_vec(raw);
+    let _ = std::fs::remove_file(&out_path);
+    let rec = Command::new(bin()).args(["record", "--seconds", "0", "--db"]).arg(&db).output().unwrap();
+    assert!(rec.status.success(), "{}", String::from_utf8_lossy(&rec.stderr));
+    assert!(std::path::Path::new(&db).exists(), "must record to the exact path given");
+    let ex = Command::new(bin()).args(["export", "--db"]).arg(&db).arg("--out").arg(&out_path).output().unwrap();
+    assert!(ex.status.success(), "{}", String::from_utf8_lossy(&ex.stderr));
+    assert!(std::path::Path::new(&out_path).exists());
+}
