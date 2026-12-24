@@ -635,12 +635,14 @@ struct App {
     bookmarks: std::collections::HashSet<RowKey>,
     view_stale: bool,        // filter text changed: rebuild the view before using it
     refresh_requested: bool, // reload on the next loop pass
+    help_scroll: usize,      // like detail_scroll, clamped when drawn
+    detail_of: Option<RowKey>, // row detail_scroll belongs to
 }
 /// Longest filter kept; more than any row could match anyway.
 const MAX_FILTER_CHARS: usize = 256;
 impl App {
     fn new(loaded: Loaded) -> Self {
-        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None, view_stale: false, refresh_requested: false };
+        let mut a = App { loaded, view: Vec::new(), selected: 0, scroll: 0, detail_scroll: 0, focus: Focus::Timeline, mode: Mode::Normal, filter_text: String::new(), filter_draft: String::new(), filter_before: String::new(), type_mode: TypeMode::All, sort_mode: SortMode::Chrono, follow: false, detail_full: false, status: String::new(), auto_refresh: false, last_refresh: Instant::now(), layout: Layout::default(), frame_count: 0, last_click: None, theme_idx: 0, split_pct: 62, palette_query: String::new(), palette_index: 0, mouse_down: false, bookmarks: std::collections::HashSet::new(), globe_open: false, globe_yaw: 0.0, globe_pitch: 0.0, globe_zoom: 1.0, globe_auto: true, globe_markers: Vec::new(), globe_grid: Vec::new(), last_mouse: None, view_stale: false, refresh_requested: false, help_scroll: 0, detail_of: None };
         a.rebuild_view();
         a
     }
@@ -784,6 +786,11 @@ impl App {
     fn handle_mouse(&mut self, code: u32, x: u16, y: u16, release: bool) {
         if release { self.mouse_down = false; return; }
         let (x, y) = (x.saturating_sub(1) as usize, y.saturating_sub(1) as usize); // SGR coords are 1-based
+        if code & 64 != 0 && code & 2 != 0 { return; } // horizontal wheel
+        if self.mode == Mode::Help {
+            if code & 64 != 0 { self.help_scroll = if code & 1 == 1 { self.help_scroll + 3 } else { self.help_scroll.saturating_sub(3) }; }
+            return;
+        }
         let in_rect = |r: &(usize, usize, usize, usize)| Layout::contains(r, x, y);
         if self.mode == Mode::Palette && code & 64 != 0 {
             let n = palette_filtered(&self.palette_query, PALETTE_COMMANDS).len();
@@ -803,8 +810,8 @@ impl App {
                     // Minus: dragging down must agree with the Down key (pitch decreases).
                     self.globe_pitch = (self.globe_pitch - (y as i32 - ly as i32) as f64 * 0.02).clamp(-1.2, 1.2);
                 }
-            } else if code & 32 != 0 && code & 3 == 0 && !self.mouse_down {
-                // Hover: inspect nearest marker in place.
+            } else if code & 32 != 0 && code & 3 == 3 {
+                // Hover (motion without a button is reported as button 3): inspect nearest marker in place.
                 if let Some((mx, my, idx)) = self.globe_markers.iter().min_by_key(|(mx, my, _)| (*mx as i32 - x as i32).abs() + (*my as i32 - y as i32).abs()).copied() {
                     if (mx as i32 - x as i32).abs() + (my as i32 - y as i32).abs() <= 3 {
                         let label = self.marker_label(idx);
@@ -920,6 +927,10 @@ impl App {
                 Key::Esc | Key::Char('?') => { self.mode = Mode::Normal; }
                 Key::Char('q') => return true,
                 Key::CtrlC => return true,
+                Key::Down | Key::Char('j') | Key::Char('s') => { self.help_scroll += 1; }
+                Key::Up | Key::Char('k') | Key::Char('w') => { self.help_scroll = self.help_scroll.saturating_sub(1); }
+                Key::PageDown => { self.help_scroll += 10; }
+                Key::PageUp => { self.help_scroll = self.help_scroll.saturating_sub(10); }
                 _ => {}
             },
             Mode::Normal => {
@@ -1224,8 +1235,30 @@ fn summary_content(app: &App, w: usize) -> Vec<String> {
     }
     out
 }
-fn detail_content(app: &App, w: usize) -> Vec<String> {
-    app.selected_row().map(|r| detail_lines(r).iter().skip(app.detail_scroll).map(|l| trunc(l, w)).collect()).unwrap_or_else(|| vec![trunc("(no selection)", w)])
+/// Split into lines of at most `w` columns; an empty line stays one line.
+fn wrap(s: &str, w: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for c in s.chars().filter(|c| !c.is_control()) {
+        let cw = char_width(c);
+        if used + cw > w && used > 0 { lines.push(String::new()); used = 0; }
+        if let Some(l) = lines.last_mut() { l.push(c); }
+        used += cw;
+    }
+    lines
+}
+/// The part of `lines` visible in `h` rows. Clamps `scroll`, so scrolling past
+/// the end doesn't have to be undone key by key.
+fn scrolled(lines: Vec<String>, scroll: &mut usize, h: usize) -> Vec<String> {
+    *scroll = (*scroll).min(lines.len().saturating_sub(h.max(1)));
+    lines.into_iter().skip(*scroll).collect()
+}
+/// Details of the selected row, wrapped: journal lines are far wider than the pane.
+fn detail_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
+    let Some((key, lines)) = app.selected_row().map(|r| (row_key(r), detail_lines(r))) else { return vec![trunc("(no selection)", w)] };
+    if app.detail_of != Some(key) { app.detail_of = Some(key); app.detail_scroll = 0; }
+    let wrapped = lines.iter().flat_map(|l| wrap(l, w)).map(|l| trunc(&l, w)).collect();
+    scrolled(wrapped, &mut app.detail_scroll, h)
 }
 fn timeline_content(app: &mut App, w: usize, h: usize) -> Vec<String> {
     app.layout.timeline_visible = h;
@@ -1582,7 +1615,10 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
         let inner = width.saturating_sub(2);
         let mut content: Vec<String> = vec![trunc(&format!("> {}█", app.palette_query), inner), trunc("", inner)];
         let items = palette_filtered(&app.palette_query, PALETTE_COMMANDS);
-        for (i, (_, title, _)) in items.iter().enumerate() {
+        // Keep the chosen entry visible on short terminals.
+        let room = body_h.saturating_sub(4).max(1);
+        let skip = (app.palette_index + 1).saturating_sub(room);
+        for (i, (_, title, _)) in items.iter().enumerate().skip(skip) {
             let line = trunc(&format!("{} {title}", if i == app.palette_index { "▶" } else { " " }), inner);
             content.push(if i == app.palette_index { format!("\x1b[1m{}{}{line}\x1b[0m", rgb_fg((27, 11, 46)), rgb_bg(theme.accent2)) } else { line });
         }
@@ -1590,7 +1626,8 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
         lines.extend(box_frame("Command palette — Enter run · Esc close", &content, width, body_h, true, &theme));
     } else if app.mode == Mode::Help {
-        let content: Vec<String> = HELP_LINES.iter().map(|l| trunc(l, width.saturating_sub(2))).collect();
+        let text = HELP_LINES.iter().map(|l| trunc(l, width.saturating_sub(2))).collect();
+        let content = scrolled(text, &mut app.help_scroll, body_h.saturating_sub(2));
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
         lines.extend(box_frame("Help", &content, width, body_h, false, &theme));
     } else if app.globe_open {
@@ -1598,7 +1635,7 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
         lines.extend(box_frame("Globe — drag/arrows rotate · wheel zoom · space pause · click a marker · Esc back", &content, width, body_h, true, &theme));
     } else if app.detail_full {
-        let content = detail_content(app, width.saturating_sub(2));
+        let content = detail_content(app, width.saturating_sub(2), body_h.saturating_sub(2));
         app.layout = Layout { timeline: (0, 0, 0, 0), summary: (0, 0, 0, 0), detail: (0, 1, width, body_h), timeline_visible: 0 };
         lines.extend(box_frame("Detail — Enter/Esc/q closes", &content, width, body_h, true, &theme));
     } else if width >= 90 {
@@ -1613,7 +1650,7 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
         let tl = timeline_content(app, left_w.saturating_sub(2), body_h.saturating_sub(2));
         let left_lines = box_frame("Timeline", &tl, left_w, body_h, app.focus == Focus::Timeline, &theme);
         let sum_lines = box_frame("Summary", &summary_plain, right_w, summary_h, false, &theme);
-        let det_content = detail_content(app, right_w.saturating_sub(2));
+        let det_content = detail_content(app, right_w.saturating_sub(2), detail_h.saturating_sub(2));
         let det_lines = box_frame("Detail", &det_content, right_w, detail_h, app.focus == Focus::Detail, &theme);
         let right_lines: Vec<String> = sum_lines.into_iter().chain(det_lines).collect();
         for i in 0..body_h {
@@ -1631,13 +1668,14 @@ fn build_lines(app: &mut App, width: usize, height: usize) -> Vec<String> {
         lines.extend(box_frame("Timeline", &tl, width, tl_h, app.focus == Focus::Timeline, &theme));
         let mut combined = summary_content(app, width.saturating_sub(2));
         combined.push(trunc("───", width.saturating_sub(2)));
-        combined.extend(detail_content(app, width.saturating_sub(2)));
+        let detail_rows = bottom_h.saturating_sub(2 + combined.len());
+        combined.extend(detail_content(app, width.saturating_sub(2), detail_rows));
         lines.extend(box_frame("Summary + Detail", &combined, width, bottom_h, app.focus == Focus::Detail, &theme));
     }
     let mode_s = match app.mode {
         Mode::FilterInput => format!("/{}█  (live · Enter keep · Esc revert)", app.filter_draft),
         Mode::Palette => "palette: type to search · ↑↓ select · Enter run · Esc close".to_string(),
-        Mode::Help => "? help · Esc close".to_string(),
+        Mode::Help => "help · ↑↓ scroll · Esc close".to_string(),
         Mode::Normal => format!("q quit · ? help · ^P palette · /filter{:?} · m/e type{} · o sort:{:?} · f follow:{} · t theme:{} · Tab focus:{:?} · A auto:{} · wheel+click ok",
             app.filter_text,
             match app.type_mode { TypeMode::All => "all", TypeMode::Metrics => "=metrics", TypeMode::Events => "=events" },
@@ -1768,6 +1806,9 @@ pub fn cmd_tui(path: &Path, session_want: Option<i64>, filter: &TimelineFilter) 
                 Ok(Some(0)) => break, // EOF (pty closed)
                 Ok(Some(n)) => {
                     for k in parser.feed(&buf[..n]) {
+                        // Plain mouse movement only matters on the globe; don't
+                        // redraw everything while it crosses the window.
+                        if matches!(k, Key::Mouse { code, .. } if code & 35 == 35) && !app.globe_open { continue; }
                         dirty = true;
                         if app.handle_key(k) { quit = true; break; }
                     }
@@ -1919,6 +1960,56 @@ mod tests {
         assert!(cut && sec(&rows[0]) == 100 && sec(rows.last().unwrap()) == 50_099);
         let (rows, cut) = load_window(&conn, 1, &TimelineFilter { since_ns: Some(0), until_ns: Some(9_000_000_000), ..Default::default() }).unwrap();
         assert!(!cut && rows.len() == 11, "10 metrics and the early event");
+    }
+    #[test]
+    fn detail_wraps_and_scroll_is_clamped() {
+        let mut long = mrow(0, "journal", 0.0);
+        long.is_metric = false;
+        long.payload = format!("{}THE-END", "x".repeat(300));
+        let mut app = app_with(vec![long, mrow(1, "cpu.user_ticks", 1.0)]);
+        app.detail_full = true;
+        build_lines(&mut app, 80, 12);
+        app.detail_scroll = 10_000;
+        let text = build_lines(&mut app, 80, 12).join("");
+        assert!(text.contains("THE-END"), "scrolling past the end shows the last lines");
+        assert!(app.detail_scroll < 100, "and does not run away: {}", app.detail_scroll);
+        app.selected = 1;
+        build_lines(&mut app, 80, 12);
+        assert_eq!(app.detail_scroll, 0, "another row starts at its top");
+        assert_eq!(wrap("a日b", 2), vec!["a", "日", "b"]);
+        assert_eq!(wrap("", 5), vec![""]);
+    }
+    #[test]
+    fn help_and_palette_reach_their_last_line_on_80x24() {
+        let mut app = app_with(vec![mrow(0, "cpu.user_ticks", 1.0)]);
+        app.handle_key(Key::Char('?'));
+        for _ in 0..5 { app.handle_key(Key::PageDown); }
+        assert!(build_lines(&mut app, 80, 24).join("").contains("echest tui --since"));
+        app.handle_key(Key::Esc);
+        app.handle_key(Key::CtrlP);
+        for _ in 0..PALETTE_COMMANDS.len() { app.handle_key(Key::Down); }
+        assert!(build_lines(&mut app, 80, 24).iter().any(|l| l.contains('▶')), "the chosen entry must stay visible");
+    }
+    #[test]
+    fn globe_hover_shows_the_marker() {
+        let mut app = app_with(vec![mrow(0, "cpu.user_ticks", 1.0)]);
+        app.globe_open = true;
+        app.globe_markers = vec![(10, 5, 0)];
+        app.handle_mouse(35, 11, 6, false); // motion, no button, 1-based
+        assert!(app.status.contains("cpu.user_ticks"), "{}", app.status);
+    }
+    /// Every screen at every size the event loop allows, plus absurd ones.
+    #[test]
+    fn rendering_never_panics_at_any_size() {
+        let mut app = app_with((0..200).map(|i| mrow(i * 1_000_000_000, "mem.total_bytes", i as f64)).collect());
+        for (mode, globe, detail) in [(Mode::Normal, false, false), (Mode::Normal, true, false), (Mode::Normal, false, true), (Mode::Help, false, false), (Mode::Palette, false, false)] {
+            (app.mode, app.globe_open, app.detail_full) = (mode, globe, detail);
+            for w in [1, 2, 7, 40, 41, 89, 90, 91, 200] {
+                for h in [1, 2, 3, 10, 11, 14, 24, 60] {
+                    assert_eq!(build_lines(&mut app, w, h).len(), h, "{w}x{h}");
+                }
+            }
+        }
     }
     #[test]
     fn sort_modes_reorder() {
