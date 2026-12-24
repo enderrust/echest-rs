@@ -502,7 +502,7 @@ mod tests {
         let mut app = App::new(loaded);
         app.sort_mode = SortMode::Name;
         app.rebuild_view();
-        let names: Vec<&str> = app.view.iter().map(|&i| app.loaded.rows[i].name.as_str()).collect();
+        let names: Vec<&str> = app.view.iter().map(|&i| &*app.loaded.rows[i].name).collect();
         assert_eq!(names, vec!["cpu.user_ticks", "cpu.user_ticks", "mem.available_bytes"]);
         app.sort_mode = SortMode::Value;
         app.rebuild_view();

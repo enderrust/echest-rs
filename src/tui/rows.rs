@@ -21,7 +21,7 @@ fn search_text(r: &TimelineRow) -> String {
 pub fn search_text_lower_into(r: &TimelineRow, buf: &mut String) {
     use std::fmt::Write as _;
     buf.clear();
-    for (i, field) in [&r.name, &r.labels, &r.source, &r.payload].into_iter().enumerate() {
+    for (i, field) in [&*r.name, &*r.labels, &r.source, &r.payload].into_iter().enumerate() {
         if i > 0 { buf.push(' '); }
         for c in field.chars() { buf.extend(c.to_lowercase()); }
     }
@@ -35,7 +35,7 @@ fn row_matches(r: &TimelineRow, text: &str, mode: TypeMode) -> bool {
 pub fn row_text(r: &TimelineRow) -> String {
     if r.is_metric {
         let val = r.value.map(|x| format!("{x}")).unwrap_or_else(|| "MISSING".into());
-        format!("METRIC {}={} q={} {}", r.name, val, r.quality, r.labels)
+        format!("METRIC {}={} q={} {}", r.name, val, r.quality(), r.labels)
     } else {
         format!("EVENT {} src={} {}", r.name, r.source, r.payload)
     }
@@ -49,7 +49,7 @@ pub fn detail_lines(r: &TimelineRow) -> Vec<String> {
     ];
     if r.is_metric {
         v.push(format!("value: {}", r.value.map(|x| format!("{x}")).unwrap_or_else(|| "null (missing/unavailable)".into())));
-        v.push(format!("quality: {}", r.quality));
+        v.push(format!("quality: {}", r.quality()));
         v.push(format!("labels: {}", r.labels));
     } else {
         v.push(format!("source: {}", r.source));

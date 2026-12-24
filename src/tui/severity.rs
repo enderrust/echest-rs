@@ -28,8 +28,8 @@ pub fn severity_maps_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Severity
     let mut last_rate: HashMap<(u32, u32), (i64, f64)> = Default::default();
     for r in rows {
         if !r.is_metric { continue; }
-        if r.name == "mem.total_bytes" { if let Some(v) = r.value { m.mem_total = v; } }
-        if matches!(r.name.as_str(), "disk.write_bytes" | "disk.read_bytes" | "net.rx_bytes" | "net.tx_bytes" | "process.cpu_ticks") {
+        if &*r.name == "mem.total_bytes" { if let Some(v) = r.value { m.mem_total = v; } }
+        if matches!(&*r.name, "disk.write_bytes" | "disk.read_bytes" | "net.rx_bytes" | "net.tx_bytes" | "process.cpu_ticks") {
             if let Some(v) = r.value {
                 let key = (intern(&mut m.label_ids, &r.labels), intern(&mut m.metric_ids, &r.name));
                 if let Some(&(pel, pv)) = last_rate.get(&key) {
@@ -43,7 +43,7 @@ pub fn severity_maps_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Severity
     }
     if m.mem_total > 0.0 {
         for r in rows {
-            if r.is_metric && r.name == "mem.available_bytes" {
+            if r.is_metric && &*r.name == "mem.available_bytes" {
                 if let Some(v) = r.value { m.mem_avail_pct.insert(r.elapsed, v / m.mem_total); }
             }
         }
@@ -57,7 +57,7 @@ fn severity_maps(rows: &[TimelineRow]) -> SeverityMaps { severity_maps_with_cpu(
 /// How alarming a row is, 0..1. Rough hand-picked scales; only the globe uses it.
 pub fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     if !row.is_metric {
-        return match row.name.as_str() {
+        return match &*row.name {
             "queue_overflow" => 0.95,
             "process_exit" => 0.55,
             "battery_status" => 0.5,
@@ -71,20 +71,20 @@ pub fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
     // must not render as a critical marker).
     let Some(v) = row.value else { return 0.05; };
     let busy = maps.cpu_busy.range(..=row.elapsed).next_back().map(|(_, v)| *v).unwrap_or(0.0);
-    let rate = maps.metric_ids.get(row.name.as_str())
-        .zip(maps.label_ids.get(row.labels.as_str()))
+    let rate = maps.metric_ids.get(&*row.name)
+        .zip(maps.label_ids.get(&*row.labels))
         .and_then(|(&mid, &lid)| maps.rates.get(&(lid, mid, row.elapsed)))
         .copied()
         .unwrap_or(0.0);
     let sev = if row.name.starts_with("cpu.") {
         busy
-    } else if row.name == "process.cpu_ticks" {
+    } else if &*row.name == "process.cpu_ticks" {
         (rate / 300.0).clamp(0.0, 1.0) // ticks/s; 300 ≈ 3 saturated cores at 100Hz
-    } else if row.name == "mem.available_bytes" {
+    } else if &*row.name == "mem.available_bytes" {
         1.0 - maps.mem_avail_pct.range(..=row.elapsed).next_back().map(|(_, p)| *p).unwrap_or(1.0)
-    } else if row.name == "mem.total_bytes" {
+    } else if &*row.name == "mem.total_bytes" {
         0.05
-    } else if row.name == "process.rss_bytes" {
+    } else if &*row.name == "process.rss_bytes" {
         if maps.mem_total > 0.0 { (v / (maps.mem_total * 0.25)).clamp(0.0, 1.0) } else { 0.1 }
     } else if row.name.starts_with("disk.") {
         (rate / 150e6).clamp(0.0, 1.0)
@@ -92,7 +92,7 @@ pub fn severity_at(maps: &SeverityMaps, row: &TimelineRow) -> f64 {
         (rate / 20e6).clamp(0.0, 1.0)
     } else if row.name.starts_with("thermal.") {
         (v / 95.0).clamp(0.0, 1.0)
-    } else if row.name == "battery.capacity_pct" {
+    } else if &*row.name == "battery.capacity_pct" {
         (1.0 - v / 100.0).clamp(0.0, 1.0)
     } else {
         busy * 0.5

@@ -19,7 +19,10 @@ pub fn with_stdout(cmd: impl FnOnce(&mut BufWriter<std::io::Stdout>) -> CmdResul
     out.flush()?;
     res
 }
-pub fn json_escape(s: &str) -> String {
+/// Text for inside a JSON string. Borrowed when there is nothing to escape,
+/// which is nearly always.
+pub fn json_escape(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') { return s.into(); }
     let mut o = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {
@@ -29,7 +32,7 @@ pub fn json_escape(s: &str) -> String {
             c => o.push(c),
         }
     }
-    o
+    o.into()
 }
 /// Text for a terminal. Process names, window classes and journal lines come
 /// from other programs; a raw ESC in one could rewrite the user's screen.

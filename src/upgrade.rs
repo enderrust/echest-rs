@@ -94,7 +94,7 @@ mod tests {
         cmd_upgrade(&db).unwrap(); // a second run changes nothing
         let conn = open_db_readonly(&db).unwrap();
         let rows = load_timeline(&conn, 1, 100, false, &TimelineFilter::default()).unwrap();
-        let got: Vec<_> = rows.iter().map(|r| (r.elapsed, r.wall, r.name.as_str(), r.value, r.quality.as_str(), r.labels.as_str())).collect();
+        let got: Vec<_> = rows.iter().map(|r| (r.elapsed, r.wall, &*r.name, r.value, if r.is_metric { r.quality() } else { "" }, &*r.labels)).collect();
         assert_eq!(got, vec![
             (5, 1_003_000_005, "disk.read_bytes", Some(10.0), "ok", "dev=sda"),
             (5, 1_003_000_005, "disk.read_bytes", Some(20.0), "ok", "dev=sdb"),

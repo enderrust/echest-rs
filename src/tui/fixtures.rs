@@ -6,7 +6,7 @@ use super::data::{Loaded, summarize};
 
 /// A metric row at `elapsed` ns.
 pub fn mrow(elapsed: i64, name: &str, value: f64) -> TimelineRow {
-    TimelineRow { id: elapsed, elapsed, wall: elapsed, is_metric: true, name: name.into(), value: Some(value), quality: "ok".into(), labels: String::new(), source: String::new(), payload: String::new() }
+    TimelineRow { id: elapsed, elapsed, wall: elapsed, is_metric: true, name: name.into(), value: Some(value), ..TimelineRow::default() }
 }
 /// An app showing `rows` as one finished session.
 pub fn app_with(rows: Vec<TimelineRow>) -> App {

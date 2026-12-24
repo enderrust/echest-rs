@@ -61,9 +61,9 @@ fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
     }
     // Min by raw bytes (compare like with like), pct computed once total is known.
     // Latest total: hotplug changes it, and severity_maps also uses the last one.
-    let mem_total = rows.iter().rev().find(|r| r.is_metric && r.name == "mem.total_bytes").and_then(|r| r.value).unwrap_or(0.0);
+    let mem_total = rows.iter().rev().find(|r| r.is_metric && &*r.name == "mem.total_bytes").and_then(|r| r.value).unwrap_or(0.0);
     let mem_min = if mem_total > 0.0 {
-        rows.iter().filter(|r| r.is_metric && r.name == "mem.available_bytes")
+        rows.iter().filter(|r| r.is_metric && &*r.name == "mem.available_bytes")
             .filter_map(|r| r.value.map(|v| (v, r.elapsed)))
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(v, el)| (v / mem_total * 100.0, el))
@@ -74,8 +74,8 @@ fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
         .map(|((dev, _), (rate, el))| (dev.clone(), *rate / 1e6, *el));
     let mut procs = ProcCpu::default();
     for r in rows {
-        if !r.is_metric && r.name == "process_start" { procs.started(&r.payload); }
-        else if r.is_metric && r.name == "process.cpu_ticks" { if let Some(v) = r.value { procs.add(&r.labels, (r.elapsed, v), (r.elapsed, v)); } }
+        if !r.is_metric && &*r.name == "process_start" { procs.started(&r.payload); }
+        else if r.is_metric && &*r.name == "process.cpu_ticks" { if let Some(v) = r.value { procs.add(&r.labels, (r.elapsed, v), (r.elapsed, v)); } }
     }
     let top_procs: Vec<(String, f64)> = procs.top(3).into_iter().map(|(comm, _, used)| (comm.to_string(), used)).collect();
     Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets_from(cpu) }
@@ -151,7 +151,7 @@ mod tests {
         let sec = |r: &TimelineRow| r.elapsed / 1_000_000_000;
         let (rows, cut) = load_window(&conn, 1, &TimelineFilter::default()).unwrap();
         assert!(cut && rows.len() == MAX_ROWS);
-        assert_eq!((sec(&rows[0]), rows.last().unwrap().name.as_str()), (10_001, "late"));
+        assert_eq!((sec(&rows[0]), &*rows.last().unwrap().name), (10_001, "late"));
         assert!(rows.windows(2).all(|w| w[0].elapsed <= w[1].elapsed));
         let (rows, cut) = load_window(&conn, 1, &TimelineFilter { since_ns: Some(100_000_000_000), ..Default::default() }).unwrap();
         assert!(cut && sec(&rows[0]) == 100 && sec(rows.last().unwrap()) == 50_099);
