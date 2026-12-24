@@ -21,14 +21,9 @@ pub struct CpuSeries {
     pub intervals: Vec<(i64, i64, f64)>,            // (start, end, raw busy %) in time order
 }
 pub fn cpu_series(rows: &[TimelineRow]) -> CpuSeries {
-    let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
-    for r in rows {
-        if r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks") {
-            if let Some(v) = r.value { cpu_rows.push((r.elapsed, r.name.clone(), v)); }
-        }
-    }
     let mut s = CpuSeries::default();
-    let Ok(by_t) = cpu_totals(cpu_rows.into_iter().map(Ok)) else { return s };
+    let by_t = cpu_totals(rows.iter().filter(|r| r.is_metric && r.name.starts_with("cpu.") && r.name.ends_with("_ticks"))
+        .filter_map(|r| Some((r.elapsed, &*r.name, r.value?))));
     let pts: Vec<_> = by_t.iter().collect();
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
@@ -73,14 +68,14 @@ fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(v, el)| (v / mem_total * 100.0, el))
     } else { None };
-    let (peaks, _) = peak_rates(rows.iter().filter(|r| r.is_metric && (r.name == "disk.write_bytes" || r.name == "disk.read_bytes")).map(|r| Ok((r.labels.clone(), r.name.clone(), r.elapsed, r.value.unwrap_or(0.0))))).unwrap_or_default();
-    let disk_peak = peaks.iter().filter(|((_, m), _)| m == "disk.write_bytes")
+    let peaks = peak_rates(rows.iter().filter(|r| r.is_metric && &*r.name == "disk.write_bytes").filter_map(|r| Some((&*r.labels, &*r.name, r.elapsed, r.value?))));
+    let disk_peak = peaks.iter()
         .max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal).then(b.0 .0.len().cmp(&a.0 .0.len())))
         .map(|((dev, _), (rate, el))| (dev.clone(), *rate / 1e6, *el));
     let mut procs = ProcCpu::default();
     for r in rows {
         if !r.is_metric && r.name == "process_start" { procs.started(&r.payload); }
-        else if r.is_metric && r.name == "process.cpu_ticks" { if let Some(v) = r.value { procs.sample(&r.labels, v); } }
+        else if r.is_metric && r.name == "process.cpu_ticks" { if let Some(v) = r.value { procs.add(&r.labels, (r.elapsed, v), (r.elapsed, v)); } }
     }
     let top_procs: Vec<(String, f64)> = procs.top(3).into_iter().map(|(comm, _, used)| (comm.to_string(), used)).collect();
     Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets_from(cpu) }

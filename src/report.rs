@@ -1,10 +1,10 @@
 //! `echest report`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use rusqlite::{Connection, params};
-use crate::analysis::{CpuByTime, DiskRates, ProcCpu, add_cpu};
+use crate::analysis::{CpuByTime, DISK_FLAG_RATE, DiskFlags, DiskPeaks, MAX_DISK_FLAGS, ProcCpu, RateTrack, add_cpu, device_name};
 use crate::db::{latest_session, open_snapshot};
 use crate::output::{CmdResult, printable};
 use crate::time::fmt_time;
@@ -19,41 +19,71 @@ struct Scan {
     cpu: CpuByTime,
     mem_low: Option<(f64, i64)>, // (bytes available, when)
     mem_total: Option<f64>,      // latest one: hotplug changes it
-    disk: DiskRates,
+    disk_peaks: DiskPeaks,
+    disk_flags: DiskFlags,
     procs: ProcCpu,
 }
-/// Walk the session once. Long ones have millions of readings, so a query per
-/// section would read all of them again each time, and nothing is kept per row
-/// except the CPU totals.
+/// What to do with the readings of a series.
+enum Role { Cpu, MemAvailable, MemTotal, Disk(RateTrack), Process(Option<ProcessTicks>), Other }
+type ProcessTicks = ((i64, f64), (i64, f64)); // first and latest reading: (time, ticks)
+struct Series { id: i64, metric: String, labels: String, readings: i64, bad: i64, role: Role }
+impl Series {
+    fn new(id: i64, metric: String, labels: String) -> Self {
+        let role = match metric.as_str() {
+            "mem.available_bytes" => Role::MemAvailable,
+            "mem.total_bytes" => Role::MemTotal,
+            "disk.read_bytes" | "disk.write_bytes" => Role::Disk(RateTrack::default()),
+            "process.cpu_ticks" => Role::Process(None),
+            m if m.starts_with("cpu.") && m.ends_with("_ticks") => Role::Cpu,
+            _ => Role::Other,
+        };
+        Self { id, metric, labels, readings: 0, bad: 0, role }
+    }
+}
+/// Walk the session once. Long ones have millions of readings, so whatever
+/// depends only on the series (names, labels, what to compute) is worked out
+/// before or after, and nothing is kept per reading except the CPU totals.
 fn scan(conn: &Connection, session: i64) -> rusqlite::Result<Scan> {
-    struct Series { metric: String, labels: String, n: i64, bad: i64 }
-    let mut series: HashMap<i64, Series> = conn.prepare("SELECT id,metric,labels FROM series WHERE session_id=?1")?
-        .query_map([session], |r| Ok((r.get(0)?, Series { metric: r.get(1)?, labels: r.get(2)?, n: 0, bad: 0 })))?.collect::<Result<_, _>>()?;
+    let mut series: Vec<Series> = conn.prepare("SELECT id,metric,labels FROM series WHERE session_id=?1 ORDER BY id")?
+        .query_map([session], |r| Ok(Series::new(r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    // id -> position in `series`, as a table: a session's ids lie close together.
+    let first_id = series.first().map_or(0, |s| s.id);
+    let mut position = vec![u32::MAX; series.last().map_or(0, |s| (s.id - first_id) as usize + 1)];
+    for (i, s) in series.iter().enumerate() { position[(s.id - first_id) as usize] = i as u32; }
+
     let mut s = Scan::default();
-    let mut st = conn.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='process_start'")?;
-    let mut rows = st.query([session])?;
-    while let Some(r) = rows.next()? { s.procs.started(r.get_ref(0)?.as_str()?); }
-    let mut st = conn.prepare("SELECT elapsed_ns,series_id,value FROM samples WHERE session_id=?1 ORDER BY elapsed_ns")?;
+    let mut st = conn.prepare("SELECT elapsed_ns,series_id,value FROM samples WHERE session_id=?1 ORDER BY elapsed_ns,series_id")?;
     let mut rows = st.query([session])?;
     while let Some(r) = rows.next()? {
         let (at, id, value): (i64, i64, Option<f64>) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        // Written in the same transaction as its first reading; a missing one
-        // can only be a series added after the list above was read.
-        let Some(e) = series.get_mut(&id) else { continue };
-        e.n += 1;
+        let Some(e) = position.get((id - first_id) as usize).and_then(|&i| series.get_mut(i as usize)) else { continue };
+        e.readings += 1;
         let Some(v) = value else { e.bad += 1; continue };
-        match e.metric.as_str() {
-            "mem.available_bytes" => if s.mem_low.is_none_or(|(low, _)| v < low) { s.mem_low = Some((v, at)); },
-            "mem.total_bytes" => s.mem_total = Some(v),
-            "disk.read_bytes" | "disk.write_bytes" => s.disk.add(&e.labels, &e.metric, at, v),
-            "process.cpu_ticks" => s.procs.sample(&e.labels, v),
-            m if m.starts_with("cpu.") && m.ends_with("_ticks") => add_cpu(&mut s.cpu, at, m, v),
-            _ => {}
+        match &mut e.role {
+            Role::Cpu => add_cpu(&mut s.cpu, at, &e.metric, v),
+            Role::MemAvailable => if s.mem_low.is_none_or(|(low, _)| v < low) { s.mem_low = Some((v, at)); },
+            Role::MemTotal => s.mem_total = Some(v),
+            Role::Disk(track) => if let Some(rate) = track.add(at, v) {
+                if rate > DISK_FLAG_RATE && s.disk_flags.len() < MAX_DISK_FLAGS {
+                    s.disk_flags.push(((device_name(&e.labels).to_string(), e.metric.clone()), rate, at));
+                }
+            },
+            Role::Process(ticks) => ticks.get_or_insert(((at, v), (at, v))).1 = (at, v),
+            Role::Other => {}
         }
     }
-    for e in series.into_values().filter(|e| e.n > 0) {
+
+    let mut st = conn.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='process_start'")?;
+    let mut rows = st.query([session])?;
+    while let Some(r) = rows.next()? { s.procs.started(r.get_ref(0)?.as_str()?); }
+    for e in series.into_iter().filter(|e| e.readings > 0) {
+        match e.role {
+            Role::Process(Some((first, last))) => s.procs.add(&e.labels, first, last),
+            Role::Disk(RateTrack { peak: Some(peak), .. }) => { s.disk_peaks.insert((device_name(&e.labels).to_string(), e.metric.clone()), peak); }
+            _ => {}
+        }
         let h = s.health.entry(e.metric).or_default();
-        h.0 += e.n;
+        h.0 += e.readings;
         h.1 += e.bad;
     }
     Ok(s)
@@ -66,7 +96,7 @@ pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> Cm
     let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
     outln!(out, "# Echest report\nsession={session}\nstart={}\nend={}",
         fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted (gap after last sample)".into()));
-    let Scan { health, cpu, mem_low, mem_total, disk, procs } = scan(&conn, session)?;
+    let Scan { health, cpu, mem_low, mem_total, disk_peaks, disk_flags, procs } = scan(&conn, session)?;
     outln!(out, "\n## Collector health (per metric: samples, unavailable rows)");
     for (metric, (n, bad)) in &health { outln!(out, "{metric}: samples={n} unavailable={bad}"); }
     // Derived CPU busy% between consecutive aggregate samples (correlation only, not causation).
@@ -101,12 +131,12 @@ pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> Cm
         }
     }
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
-    if !disk.peaks.is_empty() {
+    if !disk_peaks.is_empty() {
         outln!(out, "\n## Peak disk rates (counter deltas; parent+partition counters overlap, do not sum)");
-        for ((dev, metric), (rate, at)) in &disk.peaks {
+        for ((dev, metric), (rate, at)) in &disk_peaks {
             outln!(out, "{dev} {metric} peak={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
         }
-        for ((dev, metric), rate, at) in &disk.flags {
+        for ((dev, metric), rate, at) in &disk_flags {
             outln!(out, "FLAG {dev} {metric}={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
         }
     }

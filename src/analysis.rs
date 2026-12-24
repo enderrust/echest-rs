@@ -36,42 +36,40 @@ pub fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Optio
 }
 /// (dev=…, metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
 /// resets/decreases yield no interval. labels look like "dev=nvme0n1".
-type DiskKey = (String, String); // (dev, metric)
-type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)
-type DiskFlags = Vec<(DiskKey, f64, i64)>; // intervals over 100 MB/s: (key, bytes/s, elapsed_ns)
-/// Highest rate per device and direction, plus every interval over 100 MB/s
-/// (at most 100). Feed it the disk counters in time order.
+pub type DiskKey = (String, String); // (dev, metric)
+pub type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)
+pub type DiskFlags = Vec<(DiskKey, f64, i64)>; // intervals over 100 MB/s: (key, bytes/s, elapsed_ns)
+/// Follows one cumulative byte counter and remembers its highest rate.
 #[derive(Default)]
-pub struct DiskRates {
-    last: HashMap<DiskKey, (i64, f64)>,
-    pub peaks: DiskPeaks,
-    pub flags: DiskFlags,
+pub struct RateTrack {
+    last: Option<(i64, f64)>,
+    pub peak: Option<(f64, i64)>, // (bytes/s, elapsed_ns of interval end)
 }
-impl DiskRates {
-    pub fn add(&mut self, labels: &str, metric: &str, el: i64, v: f64) {
-        let key = (labels.strip_prefix("dev=").unwrap_or(labels).to_string(), metric.to_string());
-        if let Some((pel, pv)) = self.last.get(&key) {
-            let dt = (el - pel) as f64 / 1e9;
-            let dv = v - pv;
-            // Gaps (suspend, dropped batch) average a spike down: skip long
-            // intervals instead of reporting a misleadingly low rate.
-            if dt > 0.0 && dt <= 10.0 && dv >= 0.0 {
-                let rate = dv / dt;
-                if rate > 100e6 && self.flags.len() < 100 { self.flags.push((key.clone(), rate, el)); }
-                if rate > 0.0 {
-                    let e = self.peaks.entry(key.clone()).or_insert((rate, el));
-                    if rate > e.0 { *e = (rate, el); }
-                }
-            }
-        }
-        self.last.insert(key, (el, v));
+impl RateTrack {
+    /// Next reading, in time order. Returns the rate since the previous one, if
+    /// that interval is usable.
+    pub fn add(&mut self, el: i64, v: f64) -> Option<f64> {
+        let (pel, pv) = self.last.replace((el, v))?;
+        let (dt, dv) = ((el - pel) as f64 / 1e9, v - pv);
+        // A counter reset has no rate. Gaps (suspend, dropped batch) average a
+        // spike down: skip long intervals instead of reporting a misleadingly
+        // low rate.
+        if dt <= 0.0 || dt > 10.0 || dv < 0.0 { return None; }
+        let rate = dv / dt;
+        if rate > 0.0 && self.peak.is_none_or(|(p, _)| rate > p) { self.peak = Some((rate, el)); }
+        Some(rate)
     }
 }
-/// `DiskRates` over query rows.
-pub fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusqlite::Error>>) -> Result<(DiskPeaks, DiskFlags), rusqlite::Error> {
-    let mut d = DiskRates::default();
-    for r in rows { let (labels, metric, el, v) = r?; d.add(&labels, &metric, el, v); }
-    Ok((d.peaks, d.flags))
+/// Intervals above this are flagged, at most MAX_DISK_FLAGS of them.
+pub const DISK_FLAG_RATE: f64 = 100e6;
+pub const MAX_DISK_FLAGS: usize = 100;
+/// "dev=nvme0n1" to "nvme0n1".
+pub fn device_name(labels: &str) -> &str { labels.strip_prefix("dev=").unwrap_or(labels) }
+/// Highest rate per device and direction. Rows must come in time order per device.
+pub fn peak_rates<'a>(rows: impl Iterator<Item = (&'a str, &'a str, i64, f64)>) -> DiskPeaks {
+    let mut tracks: HashMap<(&str, &str), RateTrack> = HashMap::new();
+    for (labels, metric, el, v) in rows { tracks.entry((device_name(labels), metric)).or_default().add(el, v); }
+    tracks.into_iter().filter_map(|((dev, metric), t)| Some(((dev.to_string(), metric.to_string()), t.peak?))).collect()
 }
 /// elapsed -> (total ticks, idle+iowait).
 pub type CpuByTime = std::collections::BTreeMap<i64, (f64, f64)>;
@@ -83,21 +81,22 @@ pub fn add_cpu(by_t: &mut CpuByTime, el: i64, metric: &str, v: f64) {
     e.0 += v;
     if metric == "cpu.idle_ticks" || metric == "cpu.iowait_ticks" { e.1 += v; }
 }
-/// `add_cpu` over query rows.
-pub fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Error>>) -> Result<CpuByTime, rusqlite::Error> {
+/// `add_cpu` over (elapsed, metric, value) rows.
+pub fn cpu_totals<'a>(rows: impl Iterator<Item = (i64, &'a str, f64)>) -> CpuByTime {
     let mut by_t = CpuByTime::default();
-    for r in rows { let (el, metric, v) = r?; add_cpu(&mut by_t, el, &metric, v); }
-    Ok(by_t)
+    for (el, metric, v) in rows { add_cpu(&mut by_t, el, metric, v); }
+    by_t
 }
+/// (time, ticks) of the first and the latest reading, and the latest name.
+struct CpuUse { first: (i64, f64), last: (i64, f64), comm: String }
 /// CPU ticks each process used during a session, from its cumulative counter.
 /// Keyed by pid+starttime, never by name: exec and renames must not split one.
 #[derive(Default)]
 pub struct ProcCpu {
-    // (first, latest) counter value and latest name
-    pub seen: HashMap<(i64, i64), (f64, f64, String)>,
+    seen: HashMap<(i64, i64), CpuUse>,
     // Processes with a process_start event: their counter began at 0 while we
     // were recording, so what they used before the first sample counts too.
-    pub started: HashSet<(i64, i64)>,
+    started: HashSet<(i64, i64)>,
 }
 impl ProcCpu {
     pub fn key(labels: &str) -> Option<(i64, i64)> {
@@ -105,23 +104,28 @@ impl ProcCpu {
     }
     /// Payload of a process_start event.
     pub fn started(&mut self, payload: &str) { self.started.extend(Self::key(payload)); }
-    /// One process.cpu_ticks row; rows must come in time order.
-    pub fn sample(&mut self, labels: &str, ticks: f64) {
+    /// Readings of one process.cpu_ticks series, as its first and its last one
+    /// (time, ticks); the same one twice is fine. The series of a process that
+    /// changed its name are put back together here, in any order.
+    pub fn add(&mut self, labels: &str, first: (i64, f64), last: (i64, f64)) {
         let Some(key) = Self::key(labels) else { return };
         let comm = label_value(labels, "comm").unwrap_or("?");
         match self.seen.entry(key) {
-            Entry::Vacant(e) => { e.insert((ticks, ticks, comm.to_string())); }
+            Entry::Vacant(e) => { e.insert(CpuUse { first, last, comm: comm.to_string() }); }
             Entry::Occupied(mut e) => {
-                let v = e.get_mut();
-                v.1 = ticks;
-                if v.2 != comm { v.2 = comm.to_string(); }
+                let u = e.get_mut();
+                if first.0 < u.first.0 { u.first = first; }
+                if last.0 >= u.last.0 {
+                    u.last = last;
+                    if u.comm != comm { u.comm = comm.to_string(); }
+                }
             }
         }
     }
     /// The `n` busiest processes: (name, key, ticks used), most first.
     pub fn top(&self, n: usize) -> Vec<(&str, (i64, i64), f64)> {
         let mut all: Vec<_> = self.seen.iter()
-            .map(|(k, (first, last, comm))| (comm.as_str(), *k, last - if self.started.contains(k) { 0.0 } else { *first }))
+            .map(|(k, u)| (u.comm.as_str(), *k, u.last.1 - if self.started.contains(k) { 0.0 } else { u.first.1 }))
             .filter(|(_, _, used)| *used > 0.0).collect();
         all.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
         all.truncate(n);
@@ -139,27 +143,26 @@ mod tests {
     use super::*;
     #[test]
     fn cpu_totals_exclude_guest_double_count() {
-        let rows: Vec<(i64, String, f64)> = [
+        let rows = [
             (1, "cpu.user_ticks", 100.0), (1, "cpu.idle_ticks", 50.0), (1, "cpu.guest_ticks", 9999.0),
             (2, "cpu.user_ticks", 200.0), (2, "cpu.idle_ticks", 100.0), (2, "cpu.guest_nice_ticks", 9999.0),
-        ].iter().map(|(e, m, v)| (*e, m.to_string(), *v)).collect();
-        let t = cpu_totals(rows.into_iter().map(Ok)).unwrap();
+        ];
+        let t = cpu_totals(rows.into_iter());
         assert_eq!(t[&1], (150.0, 50.0));
         assert_eq!(t[&2], (300.0, 100.0));
     }
     #[test]
     fn peak_rates_ignores_resets() {
         let s = 1_000_000_000i64;
-        let rows: Vec<(String, String, i64, f64)> = [
+        let rows = [
             ("dev=sda", "disk.write_bytes", 0, 0.0),
             ("dev=sda", "disk.write_bytes", s, 100e6),
             ("dev=sda", "disk.write_bytes", 2 * s, 50e6), // counter reset: no interval
             ("dev=sda", "disk.write_bytes", 3 * s, 150e6), // +100MB in 1s from post-reset base
             ("dev=sda", "disk.read_bytes", 0, 0.0),
             ("dev=sda", "disk.read_bytes", 2 * s, 100e6), // 50 MB/s over 2s
-        ].iter().map(|(l, m, e, v)| (l.to_string(), m.to_string(), *e, *v)).collect();
-        let (p, flags) = peak_rates(rows.into_iter().map(Ok)).unwrap();
-        assert!(flags.is_empty()); // 100 MB/s exactly is not over the flag threshold
+        ];
+        let p = peak_rates(rows.into_iter());
         assert_eq!(p[&("sda".into(), "disk.write_bytes".into())], (100e6, s));
         assert_eq!(p[&("sda".into(), "disk.read_bytes".into())], (50e6, 2 * s));
     }
@@ -174,11 +177,11 @@ mod tests {
     #[test]
     fn proc_cpu_counts_from_the_start_of_new_processes() {
         let mut p = ProcCpu::default();
-        p.sample("pid=1 starttime=5 comm=old", 1000.0); // ran before the session
-        p.sample("pid=1 starttime=5 comm=old", 1010.0);
+        p.add("pid=1 starttime=5 comm=old", (1, 1000.0), (1, 1000.0)); // ran before the session
+        p.add("pid=1 starttime=5 comm=old", (2, 1010.0), (2, 1010.0));
         p.started("pid=2 starttime=9 comm=sh");
-        p.sample("pid=2 starttime=9 comm=sh", 197.0); // 197 ticks before the first scan
-        p.sample("pid=2 starttime=9 comm=build", 596.0); // exec renamed it: still one process
+        p.add("pid=2 starttime=9 comm=sh", (3, 197.0), (3, 197.0)); // 197 ticks before the first scan
+        p.add("pid=2 starttime=9 comm=build", (4, 596.0), (4, 596.0)); // exec renamed it: still one process
         assert_eq!(p.top(5), vec![("build", (2, 9), 596.0), ("old", (1, 5), 10.0)]);
     }
 }

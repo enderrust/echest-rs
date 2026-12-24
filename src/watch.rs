@@ -33,7 +33,7 @@ pub fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 for r in rows { cpu_rows.push(r?); }
             }
             cpu_rows.reverse();
-            let by_t = cpu_totals(cpu_rows.into_iter().map(Ok))?;
+            let by_t = cpu_totals(cpu_rows.iter().map(|(el, metric, v)| (*el, metric.as_str(), *v)));
             let pts: Vec<_> = by_t.iter().collect();
             if pts.len() >= 2 {
                 let (dt, di) = (pts[pts.len() - 1].1 .0 - pts[pts.len() - 2].1 .0, pts[pts.len() - 1].1 .1 - pts[pts.len() - 2].1 .1);
@@ -54,7 +54,7 @@ pub fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 for r in rows { drows.push(r?); }
             }
             drows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-            let (peaks, _) = peak_rates(drows.into_iter().map(Ok))?;
+            let peaks = peak_rates(drows.iter().map(|(labels, metric, el, v)| (labels.as_str(), metric.as_str(), *el, *v)));
             for ((dev, metric), (rate, _)) in &peaks {
                 if *rate > 0.0 { out += &format!("{dev} {metric} peak(recent) {:.1} MB/s\n", rate / 1e6); }
             }
