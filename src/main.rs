@@ -7,6 +7,7 @@ mod tui;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
@@ -352,14 +353,19 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
         let Some(p) = p else { continue };
         let key = (p.pid, p.starttime);
         state.seen.insert(key);
-        if let std::collections::hash_map::Entry::Vacant(e) = state.procs.entry(key) {
-            if state.snapshotted {
-                let comm: String = p.comm.chars().take(64).collect();
-                out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
-            } else {
-                snapshot_count += 1; // pre-existing at session start: baseline, not a start event
+        match state.procs.entry(key) {
+            // A new process is often first seen between fork and exec, still
+            // under its parent's name: keep the current one for the exit event.
+            Entry::Occupied(mut e) => if *e.get() != p.comm { e.insert(p.comm.clone()); },
+            Entry::Vacant(e) => {
+                if state.snapshotted {
+                    let comm: String = p.comm.chars().take(64).collect();
+                    out.push(ev("process_start", "proc", format!("pid={} starttime={} comm={}", p.pid, p.starttime, comm)));
+                } else {
+                    snapshot_count += 1; // pre-existing at session start: baseline, not a start event
+                }
+                e.insert(p.comm.clone());
             }
-            e.insert(p.comm.clone());
         }
         if p.state == 'D' { d_state += 1; }
         let cpu = p.utime + p.stime;
@@ -386,7 +392,9 @@ fn collect_procs(state: &mut CollectState) -> Vec<Obs> {
     let exited: Vec<_> = state.procs.keys().filter(|k| !state.seen.contains(k)).cloned().collect();
     for k in exited {
         // A skipped/failed stat read is not proof of exit: re-check the dir.
-        if Path::new(&format!("/proc/{}", k.0)).exists() { continue; }
+        // Unless the pid was seen with another start time, then it was reused.
+        let reused = state.seen.iter().any(|s| s.0 == k.0);
+        if !reused && Path::new(&format!("/proc/{}", k.0)).exists() { continue; }
         state.proc_last.remove(&k);
         let comm = state.procs.remove(&k).unwrap_or_default();
         out.push(ev("process_exit", "proc", format!("pid={} starttime={} comm={}", k.0, k.1, comm.chars().take(64).collect::<String>())));
@@ -413,7 +421,10 @@ fn collect_sensors(state: &mut CollectState, thermal: bool) -> Vec<Obs> {
             let mut seen: HashSet<String> = HashSet::new();
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with("BAT") { continue; }
+                // By type, not name: not every laptop calls it BAT0. Scope
+                // "Device" is the battery of a mouse or headset.
+                let attr = |a: &str| read(&format!("/sys/class/power_supply/{name}/{a}")).unwrap_or_default();
+                if attr("type").trim() != "Battery" || attr("scope").trim() == "Device" { continue; }
                 seen.insert(name.clone());
                 if let Some(cap) = read(&format!("/sys/class/power_supply/{name}/capacity")) {
                     if let Ok(v) = cap.trim().parse::<f64>() {
@@ -537,6 +548,9 @@ fn journal_thread(tx: std::sync::mpsc::SyncSender<EventMsg>, dropped: std::sync:
                 }
             }
         }
+        // The loop above also ends on a read error with journalctl still alive;
+        // waiting without killing it would block this thread for good.
+        let _ = child.kill();
         let _ = child.wait();
         std::thread::sleep(backoff);
         backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -2035,6 +2049,20 @@ mod tests {
         assert!(std::fs::metadata(&db).unwrap().len() <= full * 75 / 100);
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn reused_pid_emits_exit_and_renames_are_tracked() {
+        let mut state = CollectState::default();
+        collect_procs(&mut state);
+        let me = std::process::id() as i64;
+        let real = *state.procs.keys().find(|k| k.0 == me).expect("own process");
+        // An older process that had our pid, and a stale name for ourselves.
+        state.procs.insert((me, real.1 - 1), "old".into());
+        state.procs.insert(real, "before-exec".into());
+        let out = collect_procs(&mut state);
+        assert!(out.iter().any(|o| matches!(o, Obs::Event { kind, payload, .. } if kind == "process_exit" && payload.ends_with("comm=old"))), "reused pid must report the old process as gone");
+        assert!(!state.procs.contains_key(&(me, real.1 - 1)));
+        assert_ne!(state.procs[&real], "before-exec");
     }
     #[test]
     fn meminfo_bytes() {
