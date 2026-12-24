@@ -1,0 +1,15 @@
+# SQLite features Echest never uses. Leaving them out saves about 0.4 MB.
+# DBSTAT, FTS and R-Tree are only on because rusqlite's bundled build turns
+# them on; remove a line here if a query ever needs one.
+[env]
+LIBSQLITE3_FLAGS = """
+-USQLITE_ENABLE_FTS3
+-USQLITE_ENABLE_FTS3_PARENTHESIS
+-USQLITE_ENABLE_FTS5
+-USQLITE_ENABLE_RTREE
+-USQLITE_ENABLE_DBSTAT_VTAB
+-USQLITE_ENABLE_LOAD_EXTENSION
+-USQLITE_SOUNDEX
+-DSQLITE_OMIT_LOAD_EXTENSION
+-DSQLITE_OMIT_JSON
+"""
