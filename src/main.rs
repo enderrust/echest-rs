@@ -70,7 +70,10 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
-CREATE INDEX IF NOT EXISTS idx_m_quality ON metrics(session_id,metric,quality);
+-- Only bad readings, so it stays tiny. The full (session_id,metric,quality)
+-- index it replaces was a fifth of the database.
+CREATE INDEX IF NOT EXISTS idx_m_bad ON metrics(session_id,metric) WHERE quality<>'ok';
+DROP INDEX IF EXISTS idx_m_quality;
 ";
 
 // ---------- time ----------
@@ -186,8 +189,9 @@ const PSI_RESOURCES: [(&str, &str); 3] = [
     ("memory", "/proc/pressure/memory"),
     ("io", "/proc/pressure/io"),
 ];
-/// PSI: how much work stalled on CPU/memory/IO. Both smoothed averages and
-/// the cumulative `total` counter: the counter delta across a freeze still
+/// PSI: how much work stalled on CPU/memory/IO. The 10s average is for reading
+/// along; avg60 and avg300 follow from `total` and are not stored. The
+/// cumulative `total` counter: the counter delta across a freeze still
 /// quantifies the stall even though the recorder could not sample during it.
 fn parse_psi(res: &str, s: &str) -> Vec<Obs> {
     let mut out = Vec::new();
@@ -200,8 +204,6 @@ fn parse_psi(res: &str, s: &str) -> Vec<Obs> {
             let Ok(val) = v.parse::<f64>() else { continue };
             let (field, unit) = match k {
                 "avg10" => ("avg10", "pct"),
-                "avg60" => ("avg60", "pct"),
-                "avg300" => ("avg300", "pct"),
                 "total" => ("total_us", "us"),
                 _ => continue,
             };
@@ -667,7 +669,7 @@ fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, ro
     for chunk in selected.chunks(INSERT_CHUNK) {
         let mut sql = String::from("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES ");
         sql.push_str(&value_groups(chunk.len(), 8));
-        let mut st = tx.prepare(&sql)?;
+        let mut st = tx.prepare_cached(&sql)?; // almost every chunk is a full one
         // Keep the borrowed metric names alive for the whole batch: &Cow is not
         // ToSql, but &&str is, and these refs outlive execute().
         let mut metric_refs: Vec<&str> = Vec::with_capacity(chunk.len());
@@ -1261,9 +1263,12 @@ fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdRes
     outln!(out, "# Echest report\nsession={session}\nstart={}\nend={}",
         fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted (gap after last sample)".into()));
     outln!(out, "\n## Collector health (per metric: samples, unavailable rows)");
-    let mut st = conn.prepare("SELECT metric,COUNT(*),SUM(CASE WHEN quality!='ok' THEN 1 ELSE 0 END) FROM metrics WHERE session_id=?1 GROUP BY metric ORDER BY metric")?;
-    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
-    for r in rows { let (mname, n, bad) = r?; outln!(out, "{mname}: samples={n} unavailable={bad}"); }
+    // Two queries, each answered from an index alone (idx_m, idx_m_bad).
+    let bad: HashMap<String, i64> = conn.prepare("SELECT metric,COUNT(*) FROM metrics WHERE session_id=?1 AND quality<>'ok' GROUP BY metric")?
+        .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut st = conn.prepare("SELECT metric,COUNT(*) FROM metrics WHERE session_id=?1 GROUP BY metric ORDER BY metric")?;
+    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for r in rows { let (mname, n) = r?; let bad = bad.get(&mname).copied().unwrap_or(0); outln!(out, "{mname}: samples={n} unavailable={bad}"); }
     drop(st);
     // Derived CPU busy% between consecutive aggregate samples (correlation only, not causation).
     // Streamed straight from the cursor: a weeks-old session must not need
