@@ -99,7 +99,6 @@ before you share it.
 - `freeze` looks for moments when Echest itself could not run. If your desktop
   stutters but the recorder keeps up, it reports no stalls; use `tui` or
   `report` instead.
-- Suspend and resume also look like a stall.
 - It matches things by time. That points to likely causes, not proof.
 - It cannot explain kernel panics.
 - Desktop events are Hyprland only. The other metrics work on any Linux desktop.

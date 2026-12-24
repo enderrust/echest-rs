@@ -1263,6 +1263,8 @@ fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Option<f6
 }
 /// Reconstruct stalls from sample gaps: a gap means the recorder itself was
 /// starved, and cumulative counters read after it quantify what happened.
+/// Suspend does not show up here: elapsed_ns comes from CLOCK_MONOTONIC, which
+/// stops while the machine sleeps.
 fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64) -> Result<(), Box<dyn std::error::Error>> {
     let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
@@ -1307,9 +1309,9 @@ fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64) -> Result<(),
             }
         }
         suspects.dedup();
-        println!("  likely: {}", if suspects.is_empty() { "no pressure signal; could be suspend/resume or a scheduler stall".to_string() } else { suspects.join(", ") });
+        println!("  likely: {}", if suspects.is_empty() { "no pressure signal; the recorder was paused or not scheduled".to_string() } else { suspects.join(", ") });
     }
-    println!("\n## Limitations\n- A gap also happens on suspend/resume: check the wall-clock span.\n- Counters are cumulative: the deltas cover the whole gap, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
+    println!("\n## Limitations\n- Counters are cumulative: the deltas cover the whole gap, not a per-second profile.\n- Explains user-space slowness; kernel panics need pstore/kdump.");
     Ok(())
 }
 /// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
