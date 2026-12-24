@@ -23,7 +23,13 @@ pub fn search_text_lower_into(r: &TimelineRow, buf: &mut String) {
     buf.clear();
     for (i, field) in [&*r.name, &*r.labels, &r.source, &r.payload].into_iter().enumerate() {
         if i > 0 { buf.push(' '); }
-        for c in field.chars() { buf.extend(c.to_lowercase()); }
+        if field.is_ascii() { // nearly all of them, and several times faster
+            let start = buf.len();
+            buf.push_str(field);
+            buf[start..].make_ascii_lowercase();
+        } else {
+            for c in field.chars() { buf.extend(c.to_lowercase()); }
+        }
     }
     buf.push(' ');
     if let Some(v) = r.value { let _ = write!(buf, "{v}"); }
@@ -69,6 +75,13 @@ mod tests {
     fn haystack_precompute_matches_row_matches() {
         let r = mrow(0, "cpu.user_ticks", 5.0);
         let hay = search_text(&r).to_lowercase();
+        let mut fast = String::new();
+        search_text_lower_into(&r, &mut fast);
+        assert_eq!(fast, hay);
+        let mut odd = mrow(0, "CPU", 1.5);
+        odd.labels = "comm=ÄÖ_X".into();
+        search_text_lower_into(&odd, &mut fast);
+        assert_eq!(fast, search_text(&odd).to_lowercase());
         for q in ["", "CPU", "user", "5", "zzz"] {
             assert_eq!(hay.contains(&q.to_lowercase()), row_matches(&r, q, TypeMode::All), "query {q:?}");
         }

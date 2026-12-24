@@ -92,10 +92,17 @@ pub fn load_timeline(conn: &Connection, session: i64, limit: usize, newest: bool
     let kind_match = match f.kind.as_deref() { Some("metric") | Some("event") | None => None, Some(k) => Some(k) };
     if want_metric && kind_match.is_none() {
         out = load_metrics(conn, session, limit.saturating_add(1), newest, f)?; // +1 row detects truncation in cmd_timeline
+        if newest { out.reverse(); }
+    }
+    // With that many metrics, events further away than the last of them would
+    // be cut off by the caller: don't load a whole session's worth of them.
+    let (mut since_ns, mut until_ns) = (f.since_ns, f.until_ns);
+    if out.len() > limit {
+        if newest { since_ns = out.first().map(|r| r.elapsed); } else { until_ns = out.last().map(|r| r.elapsed); }
     }
     let (mut esql, mut evals) = ("SELECT elapsed_ns,wall_unix_ns,kind,source,payload,id FROM events WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
-    if let Some(s) = f.since_ns { esql += &format!(" AND elapsed_ns>=?{}", evals.len() + 1); evals.push(s.into()); }
-    if let Some(s) = f.until_ns { esql += &format!(" AND elapsed_ns<=?{}", evals.len() + 1); evals.push(s.into()); }
+    if let Some(s) = since_ns { esql += &format!(" AND elapsed_ns>=?{}", evals.len() + 1); evals.push(s.into()); }
+    if let Some(s) = until_ns { esql += &format!(" AND elapsed_ns<=?{}", evals.len() + 1); evals.push(s.into()); }
     if !want_event || f.metric.is_some() { esql += " AND 1=0"; }
     if let Some(k) = kind_match { esql += &format!(" AND kind=?{}", evals.len() + 1); evals.push(k.to_string().into()); }
     esql += &format!(" ORDER BY elapsed_ns {order},id {order} LIMIT ?{}", evals.len() + 1);
