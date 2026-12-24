@@ -642,3 +642,19 @@ fn missing_session_or_database_is_an_error() {
     assert!(Command::new(bin()).args(["freeze", "--db", &db, "--gap-seconds", &max]).output().unwrap().status.success());
     assert_eq!(Command::new(bin()).args(["freeze", "--db", &db, "--gap-seconds", "0"]).output().unwrap().status.code(), Some(2));
 }
+#[test]
+fn recorder_survives_losing_its_output() {
+    // /dev/full fails every write; a closed pipe raises SIGPIPE.
+    let db = tmp("fullout");
+    let full = || Stdio::from(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
+    let st = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).stdout(full()).stderr(full()).status().unwrap();
+    assert!(st.success(), "a full log must not stop recording: {st}");
+    let mut child = ChildGuard::new(Command::new(bin()).args(["record", "--db", &db, "--seconds", "3", "--rotate-seconds", "1"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
+    drop(child.child().stdout.take());
+    let st = child.wait().unwrap();
+    assert!(st.success(), "a closed stdout must not stop recording: {st}");
+    // For a query the output is the result: failing to write it is an error.
+    let st = Command::new(bin()).args(["report", "--db", &db]).stdout(full()).stderr(Stdio::null()).status().unwrap();
+    assert_eq!(st.code(), Some(1), "report must fail cleanly, not panic");
+}
