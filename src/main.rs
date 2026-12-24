@@ -674,9 +674,13 @@ fn insert_batch(conn: &mut Connection, session: i64, rows: &[(i64, Obs)], counte
     tx.commit()?;
     Ok(n)
 }
+/// The requested session, or the newest one. 0 means the database has none.
 fn latest_session(conn: &Connection, want: Option<i64>) -> Result<i64, Box<dyn std::error::Error>> {
     match want {
-        Some(id) => Ok(id),
+        // An unknown id must fail here: queries on it just return no rows, which
+        // reads as "no stalls" or an empty timeline.
+        Some(id) => conn.query_row("SELECT id FROM sessions WHERE id=?1", params![id], |r| r.get(0)).optional()?
+            .ok_or_else(|| format!("session {id} not found; see 'echest status'").into()),
         None => Ok(conn.query_row("SELECT COALESCE(MAX(id),0) FROM sessions", [], |r| r.get(0))?),
     }
 }
@@ -1273,7 +1277,7 @@ fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64) -> Result<(),
     if session == 0 { println!("no sessions"); return Ok(()); }
     // +0.5s tolerance: the 1s collector has scheduling jitter and a nominal
     // 1s interval must not be reported as a stall.
-    let gap_ns = gap_seconds.max(1) * 1_000_000_000 + 500_000_000;
+    let gap_ns = gap_seconds.saturating_mul(1_000_000_000).saturating_add(500_000_000);
     // cpu.idle_ticks is collected every second: the reference heartbeat.
     let times: Vec<(i64, i64)> = {
         let mut st = conn.prepare("SELECT elapsed_ns,wall_unix_ns FROM metrics WHERE session_id=?1 AND metric='cpu.idle_ticks' ORDER BY elapsed_ns")?;
@@ -1522,6 +1526,8 @@ fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     labels.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix))
 }
 fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error>> {
+    // Opening for write would create an empty database at a mistyped path.
+    if !path.is_file() { return Err(format!("database not found: {}", path.display()).into()); }
     // Same lock as record: pruning must never delete the session being recorded.
     let _lock = acquire_db_lock(path)?;
     let mut conn = open_db(path)?;
@@ -1564,8 +1570,6 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
     let src = open_db_readonly(path)?;
     let session = latest_session(&src, want)?;
     if session == 0 { return Err("no sessions to export".into()); }
-    let exists: i64 = src.query_row("SELECT COUNT(*) FROM sessions WHERE id=?1", params![session], |r| r.get(0))?;
-    if exists == 0 { return Err(format!("session {session} not found").into()); }
     let out = out.unwrap_or_else(|| PathBuf::from(format!("echest-session-{session}.db")));
     if out.exists() { return Err(format!("output already exists: {}", out.display()).into()); }
     // Build beside the destination so the final rename is atomic: a mid-way
@@ -1733,7 +1737,11 @@ fn main() {
             cmd_timeline(&db, session, opt_parsed(&args, "--limit").unwrap_or(200), args.iter().any(|a| a == "--json"), &filter)
         }
         "report" => { validate_args(&args, &["db", "session"]); cmd_report(&db, session) }
-        "freeze" => { validate_args(&args, &["db", "session", "gap-seconds"]); cmd_freeze(&db, session, opt_parsed(&args, "--gap-seconds").unwrap_or(3)) }
+        "freeze" => { validate_args(&args, &["db", "session", "gap-seconds"]); 
+            let gap = opt_parsed::<i64>(&args, "--gap-seconds").unwrap_or(3);
+            if gap < 1 { usage_err("--gap-seconds must be >= 1"); }
+            cmd_freeze(&db, session, gap)
+        }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
         #[cfg(feature = "tui")]

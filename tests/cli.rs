@@ -626,3 +626,19 @@ fn huge_keep_sessions_keeps_everything_across_rotation() {
     let s = String::from_utf8_lossy(&status.stdout);
     assert_eq!(s.matches("session=").count(), 4, "no session may be pruned: {s}");
 }
+#[test]
+fn missing_session_or_database_is_an_error() {
+    let db = tmp("missing");
+    let p = Command::new(bin()).args(["prune", "--db", &db, "--keep-sessions", "1"]).output().unwrap();
+    assert!(!p.status.success() && String::from_utf8_lossy(&p.stderr).contains("database not found"));
+    assert!(!std::path::Path::new(&db).exists(), "prune must not create a database at a mistyped path");
+    assert!(Command::new(bin()).args(["record", "--db", &db, "--seconds", "0"]).output().unwrap().status.success());
+    for cmd in ["timeline", "report", "freeze"] {
+        let o = Command::new(bin()).args([cmd, "--db", &db, "--session", "999"]).output().unwrap();
+        assert!(!o.status.success(), "{cmd} must not pretend session 999 is empty");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("session 999 not found"), "{cmd}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let max = i64::MAX.to_string();
+    assert!(Command::new(bin()).args(["freeze", "--db", &db, "--gap-seconds", &max]).output().unwrap().status.success());
+    assert_eq!(Command::new(bin()).args(["freeze", "--db", &db, "--gap-seconds", "0"]).output().unwrap().status.code(), Some(2));
+}
