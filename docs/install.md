@@ -43,8 +43,8 @@ service file to the path printed by `command -v echest`.
 
 ## Storage
 
-The service keeps 20 past sessions, starts a new one every 24 hours, and deletes
-the oldest once the database passes 512 MB. To change this, edit the flags on
+The service keeps up to 20 past sessions, starts a new one every 24 hours or
+128 MB, and deletes the oldest once the database passes 512 MB. To change this, edit the flags on
 `ExecStart` in the installed service file. The install script overwrites that
 file, so reapply your changes after updating.
 

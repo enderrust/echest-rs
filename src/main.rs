@@ -831,6 +831,11 @@ impl WriteState {
         rows.drain(..excess);
     }
 }
+/// Database size per stored row, indexes included: 499 MB for 3.5M rows.
+const BYTES_PER_ROW: u64 = 140;
+/// Never rotate by size before this many rows (about 2 minutes), so a tiny
+/// --max-db-mb doesn't turn into a new session every second.
+const MIN_ROTATE_ROWS: u64 = 10_000;
 /// Rows are buffered and committed at most once per interval: per-event commits
 /// turned an event burst into a burst of WAL writes on the recorder thread.
 /// Events are still drained every tick, so the bounded queue keeps moving.
@@ -934,6 +939,8 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let mut last_checkpoint = Instant::now();
     let mut pending: Vec<(i64, Obs)> = Vec::new();
     let mut last_flush = Instant::now();
+    let max_session_rows = (max_db_bytes / 4 / BYTES_PER_ROW).max(MIN_ROTATE_ROWS);
+    let mut size_retry_at = origin;
     let mut rotate_at = origin.checked_add(rotate_after); // None: further away than the clock can count
     // checked_add: a huge --seconds overflows Instant and would panic. No
     // deadline is the honest reading of "longer than the clock can count".
@@ -945,14 +952,21 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
         // Rotate sessions so one everlasting session cannot grow the DB without
         // bound: open the next one, close this one, prune. Not while retention
         // still runs: it holds the write lock these steps need.
-        if rotate_at.is_some_and(|t| Instant::now() >= t) && retention.as_ref().is_none_or(Retention::is_finished) {
+        // By size as well as by age: retention can only delete whole sessions, so
+        // one that fills the cap on its own would make the cap meaningless.
+        let too_big = writes.inserted >= max_session_rows && Instant::now() >= size_retry_at;
+        if (too_big || rotate_at.is_some_and(|t| Instant::now() >= t)) && retention.as_ref().is_none_or(Retention::is_finished) {
             // Open the new session first. If that fails (locked, disk full),
             // keep using the current one and retry later instead of exiting.
             match conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION]) {
-                Err(e) if is_locked(&e) => rotate_at = Some(Instant::now() + FLUSH_INTERVAL),
+                Err(e) if is_locked(&e) => {
+                    rotate_at = Some(Instant::now() + FLUSH_INTERVAL);
+                    size_retry_at = Instant::now() + FLUSH_INTERVAL;
+                }
                 Err(e) => {
                     log_err!("cannot start a new session (continuing in session {session}): {e}");
                     rotate_at = Some(Instant::now() + Duration::from_secs(60));
+                    size_retry_at = Instant::now() + Duration::from_secs(60);
                 }
                 Ok(_) => {
                     let next_session = conn.last_insert_rowid();
@@ -965,7 +979,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
                         dropped_seen = d;
                     }
                     pending.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
-                    pending.push((now_elapsed, ev("session_rotated", "core", format!("rotate_seconds={}", rotate_after.as_secs()))));
+                    pending.push((now_elapsed, ev("session_rotated", "core", format!("reason={}", if too_big { "size" } else { "age" }))));
                     writes.insert_final(&mut conn, session, origin, &mut pending);
                     // A failed close must not kill the recorder either: the row
                     // stays OPEN, which is honest.

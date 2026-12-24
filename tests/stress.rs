@@ -497,3 +497,28 @@ fn rotation_waits_for_a_locked_database() {
     assert!(sessions >= 2, "rotation must happen once the lock is gone");
     assert_eq!(dropped, 0);
 }
+
+/// A session that fills a quarter of the size cap is closed early, whatever
+/// --rotate-seconds says.
+#[test]
+fn big_sessions_rotate_by_size() {
+    let (db, dir) = tmpdb("rotatesize");
+    let sockdir = dir.join("runtime").join("hypr").join("sig");
+    std::fs::create_dir_all(&sockdir).unwrap();
+    let listener = UnixListener::bind(sockdir.join(".socket2.sock")).expect("bind fake hypr socket");
+    std::thread::spawn(move || {
+        let Ok((mut c, _)) = listener.accept() else { return };
+        // About 5000 events/s: past the 10k row minimum in a few seconds.
+        for _ in 0..200 {
+            if c.write_all("workspace>>1\n".repeat(250).as_bytes()).is_err() { return; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let mut cmd = Command::new(bin());
+    cmd.args(["record", "--db", &db, "--seconds", "8", "--max-db-mb", "4"])
+        .env("XDG_RUNTIME_DIR", dir.join("runtime")).env("HYPRLAND_INSTANCE_SIGNATURE", "sig");
+    let out = output_with_timeout(&mut cmd, 40);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, tl, _) = run(&["timeline", "--db", &db, "--session", "1", "--kind", "session_rotated"]);
+    assert!(tl.contains("reason=size"), "{tl}{}", String::from_utf8_lossy(&out.stdout));
+}
