@@ -658,3 +658,18 @@ fn recorder_survives_losing_its_output() {
     let st = Command::new(bin()).args(["report", "--db", &db]).stdout(full()).stderr(Stdio::null()).status().unwrap();
     assert_eq!(st.code(), Some(1), "report must fail cleanly, not panic");
 }
+#[test]
+fn first_run_creates_a_private_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("echest-test-{}-freshhome", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(bin()).args(["record", "--seconds", "0"]).env("HOME", &home).env_remove("XDG_DATA_HOME").output().unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("accessible by other users"), "own directory must not need a warning");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = home.join(".local/share/echest");
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&dir.join("echest.db")), 0o600);
+    let _ = std::fs::remove_dir_all(&home);
+}

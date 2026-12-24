@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -552,18 +552,34 @@ fn default_db() -> Option<PathBuf> {
     let base = xdg.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
     base.is_absolute().then(|| base.join("echest").join("echest.db"))
 }
+/// Create `dir` as 0700 if it is missing; true when this call created it.
+/// Missing parents get the normal umask, they are not ours to lock down.
+fn create_private_dir(dir: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(parent)?; }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(true),
+        Err(_) if dir.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+/// Create a missing database file as 0600 before SQLite opens it: SQLite uses
+/// the umask, which would leave it readable until the chmod that follows.
+fn create_private_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+/// Open for writing: create if missing, keep it private, bring the schema up to date.
 fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let created = !dir.exists();
-        std::fs::create_dir_all(dir)?;
-        if created {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot restrict {} to 0700: {e}", dir.display()))?;
-        } else if std::fs::metadata(dir).map(|m| m.permissions().mode() & 0o077 != 0).unwrap_or(false) {
+        let created = create_private_dir(dir)?;
+        if !created && std::fs::metadata(dir).map(|m| m.permissions().mode() & 0o077 != 0).unwrap_or(false) {
             // Not ours to chmod, but the user must know incident data is exposed.
             log_err!("warning: {} is accessible by other users; chmod 700 it to keep incident data private", dir.display());
         }
     }
+    create_private_file(path)?;
     let conn = Connection::open(path)?;
     // busy_timeout first: the WAL switch and schema DDL below must wait for a
     // concurrent recorder/prune instead of failing instantly with SQLITE_BUSY.
@@ -826,7 +842,7 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     // survive one: under systemd, stdout is a socket that journald can close.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN); }
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); } // let writes fail as errors (backoff below), don't die silently
-    if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(dir)?; }
+    if let Some(dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) { create_private_dir(dir)?; }
     let _lock = acquire_db_lock(&db_path)?; // before open_db: a second recorder must not touch the DB first
     let mut conn = open_db(&db_path)?;
     match reconcile_open_sessions(&conn) {
@@ -1606,20 +1622,26 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
     let res = (|| -> Result<(), Box<dyn std::error::Error>> {
         // Output connection is writable; the source is attached read-only via
         // a URI so copying rows can never touch the live database.
+        create_private_file(&tmp)?;
         let dest = Connection::open_with_flags(&tmp, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
         dest.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE;")?;
         dest.execute_batch(SCHEMA_V1)?;
         let src_uri = sqlite_uri(path, "ro");
         let src_uri = src_uri.replace('\'', "''"); // SQL string escaping
         dest.execute_batch(&format!("ATTACH DATABASE '{src_uri}' AS src;"))?;
+        // One transaction: the three copies see the same snapshot of a database
+        // that may still be recording.
+        dest.execute_batch("BEGIN;")?;
         let copy = (|| -> Result<(), Box<dyn std::error::Error>> {
             dest.execute("INSERT INTO main.sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count) SELECT id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count FROM src.sessions WHERE id=?1", params![session])?;
             dest.execute("INSERT INTO main.metrics(id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) SELECT id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels FROM src.metrics WHERE session_id=?1", params![session])?;
             dest.execute("INSERT INTO main.events(id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload) SELECT id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload FROM src.events WHERE session_id=?1", params![session])?;
             Ok(())
         })();
+        let ended = dest.execute_batch(if copy.is_ok() { "COMMIT;" } else { "ROLLBACK;" });
         let detached = dest.execute_batch("DETACH DATABASE src;");
         copy?;
+        ended?;
         detached?;
         // A true single-file DB: rollback journal mode, no sidecars.
         let mode: String = dest.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;

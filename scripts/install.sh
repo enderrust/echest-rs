@@ -16,17 +16,16 @@ BIN_DIR="${CARGO_HOME:-$HOME/.cargo}/bin"
 mkdir -p "$BIN_DIR"
 install -Dm755 target/release/echest "$BIN_DIR/echest"
 
-# Resolve the installed binary. Prefer what is actually on PATH; fall back to
-# the path we just installed to when the bin dir is not on PATH yet.
-ECHEST_BIN=$(command -v echest 2>/dev/null || true)
-if [ -z "$ECHEST_BIN" ]; then
-    ECHEST_BIN="$BIN_DIR/echest"
-fi
+# Run exactly what was just installed: another echest earlier on PATH may be
+# an older version.
+ECHEST_BIN="$BIN_DIR/echest"
 
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$UNIT_DIR"
 # The unit's ReadWritePaths= entry must exist before the service starts.
+# 0700 also repairs a directory an older version of this script made public.
 mkdir -p "$HOME/.local/share/echest"
+chmod 700 "$HOME/.local/share/echest"
 cp contrib/echest.service "$UNIT_DIR/echest.service"
 
 # The shipped unit hardcodes %h/.cargo/bin/echest; point ExecStart at the real

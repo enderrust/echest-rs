@@ -31,6 +31,7 @@ This records until Ctrl-C. Running `echest` with no command does the same.
 ```sh
 cargo install --locked --path .
 mkdir -p ~/.config/systemd/user ~/.local/share/echest
+chmod 700 ~/.local/share/echest
 cp contrib/echest.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable echest
@@ -66,6 +67,7 @@ tar xzf echest-*.tar.gz
 cd echest-*/
 install -Dm755 echest ~/.cargo/bin/echest
 mkdir -p ~/.config/systemd/user ~/.local/share/echest
+chmod 700 ~/.local/share/echest
 cp contrib/echest.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now echest
