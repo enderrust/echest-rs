@@ -1,5 +1,6 @@
 //! The database: schema, opening, writing rows, session bookkeeping.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -8,10 +9,22 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::obs::Obs;
+use crate::upgrade::{is_v1, upgrade_v1};
 use crate::time::now_ns;
 
-pub const SCHEMA_VERSION: i64 = 1;
-pub const SCHEMA_V1: &str = "
+/// 1: one wide `metrics` table (see upgrade.rs). 2: `series` + `samples`.
+pub const SCHEMA_VERSION: i64 = 2;
+/// A reading is a small row in `samples`, clustered in time order so writing is
+/// appending. What it measures (metric, labels, unit) is stored once per session
+/// in `series`; per session, so deleting one never affects another.
+///
+/// - `value` NULL: the reading could not be taken.
+/// - `wall_shift_ms`: wall clock minus (session start + elapsed). Near 0 until
+///   the machine sleeps or its clock is set.
+///
+/// The `metrics` view shows both joined, for tests and for looking around with
+/// the sqlite3 shell. Commands use `readings_sql`, which is much faster.
+pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions(
   id INTEGER PRIMARY KEY,
   started_at_unix_ns INTEGER NOT NULL,
@@ -21,24 +34,28 @@ CREATE TABLE IF NOT EXISTS sessions(
   inserted_samples INTEGER NOT NULL DEFAULT 0,
   metrics_count INTEGER NOT NULL DEFAULT 0,
   events_count INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS metrics(
+CREATE TABLE IF NOT EXISTS series(
   id INTEGER PRIMARY KEY,
+  session_id INTEGER NOT NULL,
+  metric TEXT NOT NULL, labels TEXT NOT NULL, unit TEXT NOT NULL,
+  UNIQUE(session_id,metric,labels));
+CREATE TABLE IF NOT EXISTS samples(
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
-  metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '',
-  quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
+  elapsed_ns INTEGER NOT NULL,
+  series_id INTEGER NOT NULL,
+  value REAL,
+  wall_shift_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(session_id,elapsed_ns,series_id)) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS metrics AS
+  SELECT s.session_id, s.elapsed_ns, e.started_at_unix_ns+s.elapsed_ns+s.wall_shift_ms*1000000 AS wall_unix_ns,
+         n.metric, s.value, n.unit, CASE WHEN s.value IS NULL THEN 'unavailable' ELSE 'ok' END AS quality, n.labels
+  FROM samples s JOIN series n ON n.id=s.series_id JOIN sessions e ON e.id=s.session_id;
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
   kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS idx_m ON metrics(session_id,metric,elapsed_ns);
 CREATE INDEX IF NOT EXISTS idx_e ON events(session_id,elapsed_ns);
-CREATE INDEX IF NOT EXISTS idx_m_time ON metrics(session_id,elapsed_ns);
--- Only bad readings, so it stays tiny. The full (session_id,metric,quality)
--- index it replaces was a fifth of the database.
-CREATE INDEX IF NOT EXISTS idx_m_bad ON metrics(session_id,metric) WHERE quality<>'ok';
-DROP INDEX IF EXISTS idx_m_quality;
 ";
 /// None when neither XDG_DATA_HOME nor HOME gives an absolute base: a relative
 /// DB path would silently record into the current directory.
@@ -76,7 +93,7 @@ pub fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
         }
     }
     create_private_file(path)?;
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     // busy_timeout first: the WAL switch and schema DDL below must wait for a
     // concurrent recorder/prune instead of failing instantly with SQLITE_BUSY.
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
@@ -91,7 +108,11 @@ pub fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     // transaction; only a power loss can drop the last commits. Writes are
     // batched ~1/s, so FULL's per-commit fsync bought little but cost a lot.
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.execute_batch(SCHEMA_V1)?; // IF NOT EXISTS: also adds new indexes to old DBs
+    if is_v1(&conn)? {
+        log_out!("upgrading {} to the new format, once; this can take a minute", path.display());
+        upgrade_v1(&mut conn).map_err(|e| format!("cannot upgrade {} (it was left as it was): {e}", path.display()))?;
+    }
+    conn.execute_batch(SCHEMA)?;
     // Repair drift instead of trusting user_version alone: an old or partial
     // DB can exist while user_version is still 0.
     ensure_column(&conn, "sessions", "dropped_samples", "INTEGER NOT NULL DEFAULT 0")?;
@@ -102,7 +123,7 @@ pub fn open_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     // reads it instead of counting all history on every call. Matches 0 rows
     // after the first run.
     conn.execute("UPDATE sessions SET
-        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+        metrics_count=(SELECT COUNT(*) FROM samples WHERE session_id=sessions.id),
         events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
         WHERE ended_at_unix_ns IS NOT NULL AND metrics_count=0 AND events_count=0 AND inserted_samples>0", [])?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -125,10 +146,13 @@ pub fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::E
         .map_err(|e| format!("cannot open database {} read-only ({e}); if this is a WAL copy without its -shm file on read-only media, copy db+wal+shm to a writable directory first", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v > 1 { return Err(format!("database schema version {v} is newer than supported (1); upgrade echest").into()); }
+    if v > SCHEMA_VERSION { return Err(format!("database schema version {v} is newer than supported ({SCHEMA_VERSION}); update echest").into()); }
+    if is_v1(&conn)? {
+        return Err(format!("{0} was written by an older version. Run 'echest upgrade --db {0}', or start the recorder on it once", path.display()).into());
+    }
     Ok(conn)
 }
-/// 100 rows x 8 columns stays far below SQLITE_MAX_VARIABLE_NUMBER.
+/// Rows per INSERT; times the columns this stays far below SQLITE_MAX_VARIABLE_NUMBER.
 const INSERT_CHUNK: usize = 100;
 /// "(?1,?2),(?3,?4)": placeholders for `n` rows of `cols` columns.
 fn value_groups(n: usize, cols: usize) -> String {
@@ -144,31 +168,55 @@ fn value_groups(n: usize, cols: usize) -> String {
     }
     sql
 }
-fn insert_metrics(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
-    let selected: Vec<(i64, &Obs)> = rows.iter().filter_map(|(e, r)| matches!(r, Obs::Metric { .. }).then_some((*e, r))).collect();
+/// The running session, as far as writing rows is concerned.
+pub struct Session {
+    pub id: i64,
+    pub origin: Instant, // elapsed_ns 0
+    started_ns: i64,     // the same moment on the wall clock
+    // series ids already looked up: labels -> [(metric, id)]
+    series: HashMap<String, Vec<(String, i64)>>,
+}
+/// Start over with an empty series cache at this many label sets: most belong
+/// to processes that are long gone.
+const MAX_CACHED_LABELS: usize = 4096;
+impl Session {
+    pub fn start(conn: &Connection) -> rusqlite::Result<Self> {
+        let (started_ns, origin) = (now_ns(), Instant::now());
+        conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![started_ns, SCHEMA_VERSION])?;
+        Ok(Self { id: conn.last_insert_rowid(), origin, started_ns, series: HashMap::new() })
+    }
+    fn series_id(&mut self, tx: &rusqlite::Transaction, metric: &str, labels: &str, unit: &str) -> rusqlite::Result<i64> {
+        if let Some((_, id)) = self.series.get(labels).and_then(|v| v.iter().find(|(m, _)| m == metric)) { return Ok(*id); }
+        tx.prepare_cached("INSERT OR IGNORE INTO series(session_id,metric,labels,unit) VALUES(?1,?2,?3,?4)")?
+            .execute(params![self.id, metric, labels, unit])?;
+        let id = tx.prepare_cached("SELECT id FROM series WHERE session_id=?1 AND metric=?2 AND labels=?3")?
+            .query_row(params![self.id, metric, labels], |r| r.get(0))?;
+        self.series.entry(labels.to_string()).or_default().push((metric.to_string(), id));
+        Ok(id)
+    }
+}
+/// SELECT over the readings of session ?1, in time order (append DESC to
+/// reverse). `metric` is a condition on the metric name; `s` is samples, `n`
+/// series. Resolving the names first makes this one walk over the session with
+/// an integer comparison per row.
+pub fn readings_sql(columns: &str, metric: &str, and: &str) -> String {
+    format!("SELECT {columns} FROM samples s CROSS JOIN series n ON n.id=s.series_id
+        WHERE s.session_id=?1 AND s.series_id IN (SELECT id FROM series WHERE session_id=?1 AND {metric})
+        AND s.value IS NOT NULL {and} ORDER BY s.elapsed_ns")
+}
+fn insert_metrics(tx: &rusqlite::Transaction, session: &mut Session, wall_origin: i64, rows: &[(i64, Obs)]) -> rusqlite::Result<usize> {
+    use rusqlite::types::Value;
+    let shift_ms = (wall_origin - session.started_ns + 500_000).div_euclid(1_000_000);
+    let mut vals: Vec<Value> = Vec::with_capacity(rows.len() * 5);
+    for (elapsed, r) in rows {
+        let Obs::Metric { metric, value, unit, labels } = r else { continue };
+        let series = session.series_id(tx, metric, labels, unit)?;
+        vals.extend([Value::Integer(session.id), Value::Integer(*elapsed), Value::Integer(series), value.map_or(Value::Null, Value::Real), Value::Integer(shift_ms)]);
+    }
     let mut n = 0;
-    for chunk in selected.chunks(INSERT_CHUNK) {
-        let mut sql = String::from("INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) VALUES ");
-        sql.push_str(&value_groups(chunk.len(), 8));
-        let mut st = tx.prepare_cached(&sql)?; // almost every chunk is a full one
-        // Keep the borrowed metric names alive for the whole batch: &Cow is not
-        // ToSql, but &&str is, and these refs outlive execute().
-        let mut metric_refs: Vec<&str> = Vec::with_capacity(chunk.len());
-        for (_, r) in chunk {
-            if let Obs::Metric { metric, .. } = *r { metric_refs.push(metric.as_ref()); }
-        }
-        let walls: Vec<i64> = chunk.iter().map(|(elapsed, _)| wall_origin + elapsed).collect();
-        let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 8);
-        let mut mi = 0;
-        for (elapsed, r) in chunk {
-            if let Obs::Metric { value, unit, quality, labels, .. } = *r {
-                vals.push(&session); vals.push(elapsed); vals.push(&walls[mi]);
-                vals.push(&metric_refs[mi]); mi += 1;
-                vals.push(value); vals.push(unit); vals.push(quality); vals.push(labels);
-            }
-        }
-        st.execute(rusqlite::params_from_iter(vals))?;
-        n += chunk.len();
+    for chunk in vals.chunks(INSERT_CHUNK * 5) {
+        let sql = format!("INSERT INTO samples(session_id,elapsed_ns,series_id,value,wall_shift_ms) VALUES {}", value_groups(chunk.len() / 5, 5));
+        n += tx.prepare_cached(&sql)?.execute(rusqlite::params_from_iter(chunk))?; // almost every chunk is a full one
     }
     Ok(n)
 }
@@ -178,7 +226,7 @@ fn insert_events(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, row
     for chunk in selected.chunks(INSERT_CHUNK) {
         let mut sql = String::from("INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source,payload) VALUES ");
         sql.push_str(&value_groups(chunk.len(), 6));
-        let mut st = tx.prepare(&sql)?;
+        let mut st = tx.prepare_cached(&sql)?;
         let walls: Vec<i64> = chunk.iter().map(|(elapsed, _)| wall_origin + elapsed).collect();
         let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() * 6);
         for ((elapsed, r), wall) in chunk.iter().zip(&walls) {
@@ -192,22 +240,29 @@ fn insert_events(tx: &rusqlite::Transaction, session: i64, wall_origin: i64, row
     }
     Ok(n)
 }
-/// Write one batch in one transaction. `origin` is the session's zero point:
-/// each row's wall time is derived from its own elapsed time, because a batch
-/// can be written long after its first row was sampled.
-pub fn insert_batch(conn: &mut Connection, session: i64, origin: Instant, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
+/// Write one batch in one transaction. Each row's wall time is derived from its
+/// own elapsed time, because a batch can be written long after its first row
+/// was sampled.
+pub fn insert_batch(conn: &mut Connection, session: &mut Session, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
     // Immediate: take the write lock up front under busy_timeout instead of
     // risking SQLITE_BUSY_SNAPSHOT when a deferred read upgrades to write.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let wall_origin = now_ns() - origin.elapsed().as_nanos() as i64;
+    if session.series.len() > MAX_CACHED_LABELS { session.series.clear(); }
+    let res = insert_rows(tx, session, rows, counters);
+    // The rollback took back series rows this batch had added.
+    if res.is_err() { session.series.clear(); }
+    res
+}
+fn insert_rows(tx: rusqlite::Transaction, session: &mut Session, rows: &[(i64, Obs)], counters: Option<(i64, i64)>) -> rusqlite::Result<usize> {
+    let wall_origin = now_ns() - session.origin.elapsed().as_nanos() as i64;
     let mut n = 0;
     // A periodic counter checkpoint rides this transaction instead of paying
     // its own commit + fsync.
     if let Some((dropped, inserted)) = counters {
-        tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session])?;
+        tx.execute("UPDATE sessions SET dropped_samples=?1, inserted_samples=?2 WHERE id=?3", params![dropped, inserted, session.id])?;
     }
     n += insert_metrics(&tx, session, wall_origin, rows)?;
-    n += insert_events(&tx, session, wall_origin, rows)?;
+    n += insert_events(&tx, session.id, wall_origin, rows)?;
     tx.commit()?;
     Ok(n)
 }
@@ -238,7 +293,7 @@ pub fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u
     // Best effort: the session is already closed, and a disk-full failure here
     // must not turn a clean shutdown into an error (status falls back to 0).
     if let Err(e) = conn.execute("UPDATE sessions SET
-        metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=?1),
+        metrics_count=(SELECT COUNT(*) FROM samples WHERE session_id=?1),
         events_count=(SELECT COUNT(*) FROM events WHERE session_id=?1) WHERE id=?1", params![session]) {
         log_err!("session count update failed (continuing): {e}");
     }
@@ -247,18 +302,18 @@ pub fn finish_session(conn: &Connection, session: i64, dropped: u64, inserted: u
 /// A crashed/killed recorder leaves its session OPEN. Holding the lock proves
 /// no recorder is running, so close such sessions with their last observed time.
 pub fn reconcile_open_sessions(conn: &Connection) -> rusqlite::Result<usize> {
-    // Last wall time by elapsed_ns, not MAX(wall): idx_m_time/idx_e are
-    // (session_id,elapsed_ns), so this is an index seek per open session
+    // Last wall time by elapsed_ns, not MAX(wall): samples and idx_e are
+    // ordered by (session_id,elapsed_ns), so this is one seek per open session
     // instead of a full scan of every row. The COUNT only runs when the
     // stored counter is missing (inserted_samples=0).
     conn.execute("UPDATE sessions SET ended_at_unix_ns=COALESCE(
-        (SELECT wall_unix_ns FROM metrics WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
+        (SELECT started_at_unix_ns+elapsed_ns+wall_shift_ms*1000000 FROM samples WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
         (SELECT wall_unix_ns FROM events WHERE session_id=sessions.id ORDER BY elapsed_ns DESC LIMIT 1),
         started_at_unix_ns),
       inserted_samples=CASE WHEN inserted_samples=0 THEN
-        (SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
+        (SELECT COUNT(*) FROM samples WHERE session_id=sessions.id)+(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
         ELSE inserted_samples END,
-      metrics_count=(SELECT COUNT(*) FROM metrics WHERE session_id=sessions.id),
+      metrics_count=(SELECT COUNT(*) FROM samples WHERE session_id=sessions.id),
       events_count=(SELECT COUNT(*) FROM events WHERE session_id=sessions.id)
       WHERE ended_at_unix_ns IS NULL", [])
 }

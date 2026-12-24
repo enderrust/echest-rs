@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use rusqlite::{Connection, params};
-use crate::db::{SCHEMA_V1, create_private_file, latest_session, open_db_readonly};
+use crate::db::{SCHEMA, SCHEMA_VERSION, create_private_file, latest_session, open_db_readonly};
 
 /// Percent-encode a path into a SQLite URI (`file:...?mode=ro`). Only
 /// unreserved characters and '/' stay literal; everything else (space, '?',
@@ -55,7 +55,8 @@ pub fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Resul
         create_private_file(&tmp)?;
         let dest = Connection::open_with_flags(&tmp, rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
         dest.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE;")?;
-        dest.execute_batch(SCHEMA_V1)?;
+        dest.execute_batch(SCHEMA)?;
+        dest.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let src_uri = sqlite_uri(path, "ro");
         let src_uri = src_uri.replace('\'', "''"); // SQL string escaping
         dest.execute_batch(&format!("ATTACH DATABASE '{src_uri}' AS src;"))?;
@@ -64,7 +65,8 @@ pub fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Resul
         dest.execute_batch("BEGIN;")?;
         let copy = (|| -> Result<(), Box<dyn std::error::Error>> {
             dest.execute("INSERT INTO main.sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count) SELECT id,started_at_unix_ns,ended_at_unix_ns,schema_version,dropped_samples,inserted_samples,metrics_count,events_count FROM src.sessions WHERE id=?1", params![session])?;
-            dest.execute("INSERT INTO main.metrics(id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels) SELECT id,session_id,elapsed_ns,wall_unix_ns,metric,value,unit,quality,labels FROM src.metrics WHERE session_id=?1", params![session])?;
+            dest.execute("INSERT INTO main.series SELECT * FROM src.series WHERE session_id=?1", params![session])?;
+            dest.execute("INSERT INTO main.samples SELECT * FROM src.samples WHERE session_id=?1", params![session])?;
             dest.execute("INSERT INTO main.events(id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload) SELECT id,session_id,elapsed_ns,wall_unix_ns,kind,source,payload FROM src.events WHERE session_id=?1", params![session])?;
             Ok(())
         })();

@@ -113,8 +113,8 @@ fn load_window(conn: &Connection, session: i64, filter: &TimelineFilter) -> Resu
     Ok((rows, excess > 0))
 }
 /// Identity of a row that survives a reload, unlike its index.
-pub type RowKey = (bool, i64);
-pub fn row_key(r: &TimelineRow) -> RowKey { (r.is_metric, r.id) }
+pub type RowKey = (bool, i64, i64);
+pub fn row_key(r: &TimelineRow) -> RowKey { (r.is_metric, r.elapsed, r.id) }
 /// Load a session (the newest if none is given) and derive summary and severity.
 pub fn load(conn: &Connection, session_want: Option<i64>, filter: &TimelineFilter) -> Result<Loaded, Box<dyn std::error::Error>> {
     let empty = || Loaded { session: 0, session_open: false, summary: summarize_with_cpu(&[], &CpuSeries::default()), rows: Vec::new(), hay: None, sev: Vec::new(), row_text: Vec::new(), truncated: false };
@@ -147,11 +147,12 @@ mod tests {
     #[test]
     fn long_sessions_load_the_newest_rows() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::db::SCHEMA_V1).unwrap();
+        conn.execute_batch(crate::db::SCHEMA).unwrap();
         conn.execute_batch("INSERT INTO sessions(id,started_at_unix_ns,schema_version) VALUES(1,0,1);
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<59999)
-            INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value) SELECT 1,i*1000000000,0,'x',i FROM n;
-            INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source) VALUES(1,5,0,'early','t'),(1,59999000000000,0,'late','t');").unwrap();
+            INSERT INTO samples(session_id,elapsed_ns,series_id,value) SELECT 1,i*1000000000,1,i FROM n;
+            INSERT INTO series(id,session_id,metric,labels,unit) VALUES(1,1,'x','','');
+            INSERT INTO events(session_id,elapsed_ns,wall_unix_ns,kind,source) VALUES(1,5,0,'early','t'),(1,59999000000000,59999000000000,'late','t');").unwrap();
         let sec = |r: &TimelineRow| r.elapsed / 1_000_000_000;
         let (rows, cut) = load_window(&conn, 1, &TimelineFilter::default()).unwrap();
         assert!(cut && rows.len() == MAX_ROWS);

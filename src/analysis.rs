@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::Entry;
+use crate::db::readings_sql;
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::parse::CPU_METRICS;
 
@@ -9,7 +10,7 @@ use crate::parse::CPU_METRICS;
 fn counter_at(conn: &Connection, session: i64, metric: &str, at: i64, before: bool) -> Option<f64> {
     let (op, ord) = if before { ("<=", "DESC") } else { (">=", "ASC") };
     conn.query_row(
-        &format!("SELECT value FROM metrics WHERE session_id=?1 AND metric=?2 AND elapsed_ns{op}?3 AND value IS NOT NULL ORDER BY elapsed_ns {ord} LIMIT 1"),
+        &format!("{} {ord} LIMIT 1", readings_sql("s.value", "metric=?2", &format!("AND s.elapsed_ns{op}?3"))),
         params![session, metric, at], |r| r.get(0)).optional().ok().flatten()
 }
 /// Delta of a cumulative counter across [from, to]: the increase that happened
@@ -36,45 +37,54 @@ pub fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Optio
 type DiskKey = (String, String); // (dev, metric)
 type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)
 type DiskFlags = Vec<(DiskKey, f64, i64)>; // intervals over 100 MB/s: (key, bytes/s, elapsed_ns)
-/// Highest rate per device and direction, plus every interval over 100 MB/s.
-/// Rows must come in time order per device.
-pub fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusqlite::Error>>) -> Result<(DiskPeaks, DiskFlags), rusqlite::Error> {
-    let mut last: std::collections::HashMap<(String, String), (i64, f64)> = Default::default();
-    let mut peaks: DiskPeaks = Default::default();
-    let mut flags: Vec<((String, String), f64, i64)> = Vec::new(); // intervals over 100 MB/s
-    for r in rows {
-        let (labels, metric, el, v) = r?;
-        let dev = labels.strip_prefix("dev=").unwrap_or(&labels).to_string();
-        let key = (dev, metric);
-        if let Some((pel, pv)) = last.get(&key) {
+/// Highest rate per device and direction, plus every interval over 100 MB/s
+/// (at most 100). Feed it the disk counters in time order.
+#[derive(Default)]
+pub struct DiskRates {
+    last: HashMap<DiskKey, (i64, f64)>,
+    pub peaks: DiskPeaks,
+    pub flags: DiskFlags,
+}
+impl DiskRates {
+    pub fn add(&mut self, labels: &str, metric: &str, el: i64, v: f64) {
+        let key = (labels.strip_prefix("dev=").unwrap_or(labels).to_string(), metric.to_string());
+        if let Some((pel, pv)) = self.last.get(&key) {
             let dt = (el - pel) as f64 / 1e9;
             let dv = v - pv;
             // Gaps (suspend, dropped batch) average a spike down: skip long
             // intervals instead of reporting a misleadingly low rate.
             if dt > 0.0 && dt <= 10.0 && dv >= 0.0 {
                 let rate = dv / dt;
-                if rate > 100e6 && flags.len() < 100 { flags.push((key.clone(), rate, el)); } // bounded
+                if rate > 100e6 && self.flags.len() < 100 { self.flags.push((key.clone(), rate, el)); }
                 if rate > 0.0 {
-                    let e = peaks.entry(key.clone()).or_insert((rate, el));
+                    let e = self.peaks.entry(key.clone()).or_insert((rate, el));
                     if rate > e.0 { *e = (rate, el); }
                 }
             }
         }
-        last.insert(key, (el, v));
+        self.last.insert(key, (el, v));
     }
-    Ok((peaks, flags))
 }
-/// elapsed -> (total ticks, idle+iowait). guest/guest_nice excluded: the kernel
-/// already counts them inside user/nice, so summing them double-counts.
-pub fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Error>>) -> Result<std::collections::BTreeMap<i64, (f64, f64)>, rusqlite::Error> {
-    let mut by_t: std::collections::BTreeMap<i64, (f64, f64)> = Default::default();
-    for r in rows {
-        let (el, mn, v) = r?;
-        if mn == "cpu.guest_ticks" || mn == "cpu.guest_nice_ticks" { continue; }
-        let e = by_t.entry(el).or_default();
-        e.0 += v;
-        if mn == "cpu.idle_ticks" || mn == "cpu.iowait_ticks" { e.1 += v; }
-    }
+/// `DiskRates` over query rows.
+pub fn peak_rates(rows: impl Iterator<Item = Result<(String, String, i64, f64), rusqlite::Error>>) -> Result<(DiskPeaks, DiskFlags), rusqlite::Error> {
+    let mut d = DiskRates::default();
+    for r in rows { let (labels, metric, el, v) = r?; d.add(&labels, &metric, el, v); }
+    Ok((d.peaks, d.flags))
+}
+/// elapsed -> (total ticks, idle+iowait).
+pub type CpuByTime = std::collections::BTreeMap<i64, (f64, f64)>;
+/// Add one CPU counter. guest/guest_nice are left out: the kernel already
+/// counts them inside user/nice, so summing them double-counts.
+pub fn add_cpu(by_t: &mut CpuByTime, el: i64, metric: &str, v: f64) {
+    if metric == "cpu.guest_ticks" || metric == "cpu.guest_nice_ticks" { return; }
+    let e = by_t.entry(el).or_default();
+    e.0 += v;
+    if metric == "cpu.idle_ticks" || metric == "cpu.iowait_ticks" { e.1 += v; }
+}
+/// `add_cpu` over query rows.
+pub fn cpu_totals(rows: impl Iterator<Item = Result<(i64, String, f64), rusqlite::Error>>) -> Result<CpuByTime, rusqlite::Error> {
+    let mut by_t = CpuByTime::default();
+    for r in rows { let (el, metric, v) = r?; add_cpu(&mut by_t, el, &metric, v); }
     Ok(by_t)
 }
 /// CPU ticks each process used during a session, from its cumulative counter.

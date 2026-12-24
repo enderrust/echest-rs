@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use rusqlite::params;
 use crate::analysis::{counter_delta, cpu_busy_in};
-use crate::db::{latest_session, open_db_readonly};
+use crate::db::{readings_sql, latest_session, open_db_readonly};
 use crate::output::CmdResult;
 use crate::time::fmt_time;
 
@@ -47,7 +47,7 @@ pub fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut
     let min_ns = gap_seconds.saturating_mul(1_000_000_000);
     let gap_ns = min_ns.saturating_add(500_000_000);
     let series = |metric: &str| -> rusqlite::Result<Vec<(i64, f64)>> {
-        conn.prepare("SELECT elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric=?2 AND value IS NOT NULL ORDER BY elapsed_ns")?
+        conn.prepare(&readings_sql("s.elapsed_ns,s.value", "metric=?2", ""))?
             .query_map(params![session, metric], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
     };
     // cpu.idle_ticks is collected every second: the reference heartbeat.
@@ -64,7 +64,7 @@ pub fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut
     found.sort_unstable();
     for (i, &(from, to, what)) in found.iter().enumerate() {
         let dur = (to - from) as f64 / 1e9;
-        let wall: i64 = conn.query_row("SELECT wall_unix_ns FROM metrics WHERE session_id=?1 AND elapsed_ns=?2 LIMIT 1", params![session, from], |r| r.get(0))?;
+        let wall: i64 = conn.query_row("SELECT started_at_unix_ns+?2+1000000*(SELECT wall_shift_ms FROM samples WHERE session_id=?1 AND elapsed_ns=?2 LIMIT 1) FROM sessions WHERE id=?1", params![session, from], |r| r.get(0))?;
         outln!(out, "\n## {what} {} at {} (+{:.1}s), lasted {dur:.1}s", i + 1, fmt_time(wall), from as f64 / 1e9);
         let mut suspects: Vec<String> = Vec::new();
         for (label, metric) in [("memory full", "psi.memory.full.total_us"), ("io full", "psi.io.full.total_us"), ("cpu some", "psi.cpu.some.total_us")] {

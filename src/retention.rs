@@ -19,7 +19,8 @@ fn prune_sessions(conn: &mut Connection, keep: i64) -> Result<usize, Box<dyn std
     let drop_ids = &ids[(keep.max(0) as usize).min(ids.len())..];
     let tx = conn.transaction()?;
     for id in drop_ids {
-        tx.execute("DELETE FROM metrics WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM samples WHERE session_id=?1", params![id])?;
+        tx.execute("DELETE FROM series WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", params![id])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", params![id])?;
     }
@@ -52,7 +53,8 @@ fn prune_to_size(conn: &mut Connection, db_path: &Path, max_bytes: u64) -> Resul
         if count <= KEEP_MIN_SESSIONS || total_size() <= max_bytes || STOP.load(Ordering::SeqCst) { break; }
         let oldest: i64 = conn.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0))?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM metrics WHERE session_id=?1", params![oldest])?;
+        tx.execute("DELETE FROM samples WHERE session_id=?1", params![oldest])?;
+        tx.execute("DELETE FROM series WHERE session_id=?1", params![oldest])?;
         tx.execute("DELETE FROM events WHERE session_id=?1", params![oldest])?;
         tx.execute("DELETE FROM sessions WHERE id=?1", params![oldest])?;
         tx.commit()?;
@@ -144,9 +146,8 @@ pub fn cmd_prune(path: &Path, keep: i64) -> Result<(), Box<dyn std::error::Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::insert_batch;
+    use crate::db::{Session, insert_batch};
     use crate::obs::{Obs, ml};
-    use std::time::Instant;
     #[test]
     fn size_cap_deletes_no_more_than_needed() {
         let dir = std::env::temp_dir().join(format!("echest-prunesize-{}", std::process::id()));
@@ -154,10 +155,10 @@ mod tests {
         let db = dir.join("a.db");
         let mut conn = open_db(&db).unwrap();
         // Ten equal sessions, about 1 MB each.
-        for s in 1..=10i64 {
-            conn.execute("INSERT INTO sessions(id,started_at_unix_ns,ended_at_unix_ns,schema_version) VALUES(?1,0,1,1)", params![s]).unwrap();
+        for _ in 0..10 {
+            let mut session = Session::start(&conn).unwrap();
             let rows: Vec<(i64, Obs)> = (0..5000).map(|i| (i, ml("disk.read_bytes", i as f64, "bytes", format!("dev=disk{i}")))).collect();
-            insert_batch(&mut conn, s, Instant::now(), &rows, None).unwrap();
+            insert_batch(&mut conn, &mut session, &rows, None).unwrap();
         }
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         let full = std::fs::metadata(&db).unwrap().len();

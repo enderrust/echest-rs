@@ -9,7 +9,7 @@ use crate::time::fmt_time;
 
 #[derive(Default)]
 pub struct TimelineRow {
-    pub id: i64, // row id in its own table: metrics and events count separately
+    pub id: i64, // series for a metric, row id for an event; unique only together with elapsed
     pub elapsed: i64, pub wall: i64, pub is_metric: bool, pub name: String,
     pub value: Option<f64>, pub quality: String, pub labels: String, pub source: String, pub payload: String,
 }
@@ -34,17 +34,20 @@ pub fn load_timeline(conn: &Connection, session: i64, limit: usize, newest: bool
         _ => (true, true),
     };
     let kind_match = match f.kind.as_deref() { Some("metric") | Some("event") | None => None, Some(k) => Some(k) };
-    let (mut msql, mut mvals) = ("SELECT elapsed_ns,wall_unix_ns,metric,value,quality,labels,id FROM metrics WHERE session_id=?1".to_string(), vec![Value::Integer(session)]);
-    if let Some(s) = f.since_ns { msql += &format!(" AND elapsed_ns>=?{}", mvals.len() + 1); mvals.push(s.into()); }
-    if let Some(s) = f.until_ns { msql += &format!(" AND elapsed_ns<=?{}", mvals.len() + 1); mvals.push(s.into()); }
+    let (mut msql, mut mvals) = ("SELECT s.elapsed_ns,s.wall_shift_ms,n.metric,s.value,n.labels,n.id FROM samples s CROSS JOIN series n ON n.id=s.series_id WHERE s.session_id=?1".to_string(), vec![Value::Integer(session)]);
+    if let Some(s) = f.since_ns { msql += &format!(" AND s.elapsed_ns>=?{}", mvals.len() + 1); mvals.push(s.into()); }
+    if let Some(s) = f.until_ns { msql += &format!(" AND s.elapsed_ns<=?{}", mvals.len() + 1); mvals.push(s.into()); }
     if !want_metric || kind_match.is_some() { msql += " AND 1=0"; }
-    if let Some(m) = &f.metric { msql += &format!(" AND metric=?{}", mvals.len() + 1); mvals.push(m.clone().into()); }
-    msql += &format!(" ORDER BY elapsed_ns {order},id {order} LIMIT ?{}", mvals.len() + 1);
+    if let Some(m) = &f.metric { msql += &format!(" AND s.series_id IN (SELECT id FROM series WHERE session_id=?1 AND metric=?{})", mvals.len() + 1); mvals.push(m.clone().into()); }
+    msql += &format!(" ORDER BY s.elapsed_ns {order},s.series_id {order} LIMIT ?{}", mvals.len() + 1);
     mvals.push(fetch.into()); // +1 row detects truncation in cmd_timeline
+    let started: i64 = conn.query_row("SELECT started_at_unix_ns FROM sessions WHERE id=?1", [session], |r| r.get(0))?;
     let mut st = conn.prepare(&msql)?;
-    let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?)))?;
+    let rows = st.query_map(rusqlite::params_from_iter(mvals.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?)))?;
     for r in rows {
-        let (el, wall, metric, v, q, labels, id) = r?;
+        let (el, shift_ms, metric, v, labels, id) = r?;
+        let wall = started + el + shift_ms * 1_000_000;
+        let q = if v.is_some() { "ok" } else { "unavailable" }.to_string();
         out.push(TimelineRow { id, elapsed: el, wall, is_metric: true, name: metric, value: v, quality: q, labels, ..Default::default() });
     }
     drop(st);

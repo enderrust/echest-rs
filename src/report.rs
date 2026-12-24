@@ -1,10 +1,10 @@
 //! `echest report`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::Path;
-use rusqlite::{OptionalExtension, params};
-use crate::analysis::{ProcCpu, cpu_totals, peak_rates};
+use rusqlite::{Connection, params};
+use crate::analysis::{CpuByTime, DiskRates, ProcCpu, add_cpu};
 use crate::db::{latest_session, open_db_readonly};
 use crate::output::{CmdResult, printable};
 use crate::time::fmt_time;
@@ -12,7 +12,53 @@ use crate::time::fmt_time;
 /// Limits that keep a report of a day-long session readable.
 const REPORT_MAX_FLAGS: usize = 50;
 const REPORT_MAX_EVENTS: i64 = 100;
-/// Summarize one session. Streams its rows: long sessions have millions.
+/// Everything the report derives from the readings.
+#[derive(Default)]
+struct Scan {
+    health: BTreeMap<String, (i64, i64)>, // metric -> (readings, unavailable ones)
+    cpu: CpuByTime,
+    mem_low: Option<(f64, i64)>, // (bytes available, when)
+    mem_total: Option<f64>,      // latest one: hotplug changes it
+    disk: DiskRates,
+    procs: ProcCpu,
+}
+/// Walk the session once. Long ones have millions of readings, so a query per
+/// section would read all of them again each time, and nothing is kept per row
+/// except the CPU totals.
+fn scan(conn: &Connection, session: i64) -> rusqlite::Result<Scan> {
+    struct Series { metric: String, labels: String, n: i64, bad: i64 }
+    let mut series: HashMap<i64, Series> = conn.prepare("SELECT id,metric,labels FROM series WHERE session_id=?1")?
+        .query_map([session], |r| Ok((r.get(0)?, Series { metric: r.get(1)?, labels: r.get(2)?, n: 0, bad: 0 })))?.collect::<Result<_, _>>()?;
+    let mut s = Scan::default();
+    let mut st = conn.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='process_start'")?;
+    let mut rows = st.query([session])?;
+    while let Some(r) = rows.next()? { s.procs.started(r.get_ref(0)?.as_str()?); }
+    let mut st = conn.prepare("SELECT elapsed_ns,series_id,value FROM samples WHERE session_id=?1 ORDER BY elapsed_ns")?;
+    let mut rows = st.query([session])?;
+    while let Some(r) = rows.next()? {
+        let (at, id, value): (i64, i64, Option<f64>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        // Written in the same transaction as its first reading; a missing one
+        // can only be a series added after the list above was read.
+        let Some(e) = series.get_mut(&id) else { continue };
+        e.n += 1;
+        let Some(v) = value else { e.bad += 1; continue };
+        match e.metric.as_str() {
+            "mem.available_bytes" => if s.mem_low.is_none_or(|(low, _)| v < low) { s.mem_low = Some((v, at)); },
+            "mem.total_bytes" => s.mem_total = Some(v),
+            "disk.read_bytes" | "disk.write_bytes" => s.disk.add(&e.labels, &e.metric, at, v),
+            "process.cpu_ticks" => s.procs.sample(&e.labels, v),
+            m if m.starts_with("cpu.") && m.ends_with("_ticks") => add_cpu(&mut s.cpu, at, m, v),
+            _ => {}
+        }
+    }
+    for e in series.into_values().filter(|e| e.n > 0) {
+        let h = s.health.entry(e.metric).or_default();
+        h.0 += e.n;
+        h.1 += e.bad;
+    }
+    Ok(s)
+}
+/// Summarize one session.
 pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
@@ -20,25 +66,11 @@ pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> Cm
     let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;
     outln!(out, "# Echest report\nsession={session}\nstart={}\nend={}",
         fmt_time(started), ended.map(fmt_time).unwrap_or_else(|| "OPEN/interrupted (gap after last sample)".into()));
+    let Scan { health, cpu, mem_low, mem_total, disk, procs } = scan(&conn, session)?;
     outln!(out, "\n## Collector health (per metric: samples, unavailable rows)");
-    // Two queries, each answered from an index alone (idx_m, idx_m_bad).
-    let bad: HashMap<String, i64> = conn.prepare("SELECT metric,COUNT(*) FROM metrics WHERE session_id=?1 AND quality<>'ok' GROUP BY metric")?
-        .query_map(params![session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-    let mut st = conn.prepare("SELECT metric,COUNT(*) FROM metrics WHERE session_id=?1 GROUP BY metric ORDER BY metric")?;
-    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    for r in rows { let (mname, n) = r?; let bad = bad.get(&mname).copied().unwrap_or(0); outln!(out, "{mname}: samples={n} unavailable={bad}"); }
-    drop(st);
+    for (metric, (n, bad)) in &health { outln!(out, "{metric}: samples={n} unavailable={bad}"); }
     // Derived CPU busy% between consecutive aggregate samples (correlation only, not causation).
-    // Streamed straight from the cursor: a weeks-old session must not need
-    // a whole-session Vec in memory just to print a report.
-    let by_t = {
-        // GLOB (not LIKE) uses idx_m's metric range; cpu_totals keys by elapsed,
-        // so SQL ORDER BY would only add a sort.
-        let mut st = conn.prepare("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric GLOB 'cpu.*_ticks' AND value IS NOT NULL")?;
-        let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
-        cpu_totals(rows)?
-    };
-    let pts: Vec<_> = by_t.iter().collect();
+    let pts: Vec<_> = cpu.iter().collect();
     outln!(out, "\n## Derived CPU busy% (from counter deltas; periods >50% busy flagged; correlations, not proven cause)");
     let mut sum = 0.0; let mut cnt = 0; let mut maxbusy = 0.0f64;
     let mut busy_runs: Vec<(i64, i64, f64)> = Vec::new(); // (from, to, peak): a line per second would bury the report
@@ -62,53 +94,21 @@ pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> Cm
     if busy_runs.len() > REPORT_MAX_FLAGS { outln!(out, "... {} more busy periods", busy_runs.len() - REPORT_MAX_FLAGS); }
     if cnt > 0 { outln!(out, "cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
     // Memory low-water mark, with when it happened.
-    // Latest non-null total (not the first sample): hotplug changes it, and a
-    // missing total must not silently suppress the whole memory section.
-    let total: Option<f64> = conn.query_row("SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1", params![session], |r| r.get(0)).optional()?;
-    // One streamed pass finds the low-water mark and when it happened; the old
-    // MIN(value) plus ORDER BY value ASC LIMIT 1 scanned the same rows twice.
-    let mut low: Option<(f64, i64)> = None;
-    {
-        let mut st = conn.prepare("SELECT elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL")?;
-        let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)))?;
-        for r in rows {
-            let (at, v) = r?;
-            if low.is_none_or(|(mn, _)| v < mn) { low = Some((v, at)); }
-        }
-    }
-    if let (Some((mn, at)), Some(tot)) = (low, total) {
+    if let (Some((mn, at)), Some(tot)) = (mem_low, mem_total) {
         if tot > 0.0 {
             outln!(out, "\nmemory available min={:.1}% of total at +{}s", mn / tot * 100.0, at / 1_000_000_000);
             if mn / tot < 0.10 { outln!(out, "FLAG mem_available={:.1}% at +{}s", mn / tot * 100.0, at / 1_000_000_000); }
         }
     }
     // Peak disk rates per device from 1s counter deltas (derived, like CPU busy).
-    {
-        let (peaks, disk_flags) = {
-            // idx_m order (metric, elapsed); labels are not needed for the sort
-            // and forced a temp b-tree.
-            let mut st = conn.prepare("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY metric,elapsed_ns")?;
-            let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
-            peak_rates(rows)?
-        };
-        if !peaks.is_empty() {
-            outln!(out, "\n## Peak disk rates (counter deltas; parent+partition counters overlap, do not sum)");
-            for ((dev, metric), (rate, at)) in &peaks {
-                outln!(out, "{dev} {metric} peak={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
-            }
-            for ((dev, metric), rate, at) in &disk_flags {
-                outln!(out, "FLAG {dev} {metric}={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
-            }
+    if !disk.peaks.is_empty() {
+        outln!(out, "\n## Peak disk rates (counter deltas; parent+partition counters overlap, do not sum)");
+        for ((dev, metric), (rate, at)) in &disk.peaks {
+            outln!(out, "{dev} {metric} peak={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
         }
-    }
-    let mut procs = ProcCpu::default();
-    {
-        let mut st = conn.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='process_start'")?;
-        let mut rows = st.query(params![session])?;
-        while let Some(r) = rows.next()? { procs.started(r.get_ref(0)?.as_str()?); }
-        let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
-        let mut rows = st.query(params![session])?;
-        while let Some(r) = rows.next()? { procs.sample(r.get_ref(0)?.as_str()?, r.get(1)?); }
+        for ((dev, metric), rate, at) in &disk.flags {
+            outln!(out, "FLAG {dev} {metric}={:.1} MB/s at +{}s", rate / 1e6, at / 1_000_000_000);
+        }
     }
     outln!(out, "\n## Top processes by CPU ticks used (identity=pid+starttime)");
     for (comm, (pid, starttime), ticks) in procs.top(10) {

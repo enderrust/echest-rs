@@ -35,7 +35,7 @@ pub fn cmd_status(path: &Path, json: bool, full_integrity: bool, out: &mut impl 
     };
     // Closed sessions store their per-type counts (written at close); only
     // the OPEN session's counters can lag, so only it needs a real COUNT.
-    let mcounts = counts("SELECT session_id,COUNT(*) FROM metrics WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
+    let mcounts = counts("SELECT session_id,COUNT(*) FROM samples WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     let ecounts = counts("SELECT session_id,COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE ended_at_unix_ns IS NULL) GROUP BY session_id")?;
     {
         let mut st = conn.prepare("SELECT id,started_at_unix_ns,ended_at_unix_ns,dropped_samples,inserted_samples,metrics_count,events_count FROM sessions ORDER BY id")?;

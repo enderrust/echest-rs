@@ -5,15 +5,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use crate::collect::{CollectState, collect_if_due, tick_timeout};
-use crate::db::{SCHEMA_VERSION, acquire_db_lock, create_private_dir, finish_session, insert_batch, is_locked, open_db, optimize, reconcile_open_sessions};
+use crate::db::{Session, acquire_db_lock, create_private_dir, finish_session, insert_batch, is_locked, open_db, optimize, reconcile_open_sessions};
 use crate::events::{EventMsg, drain_events, hypr_thread, journal_thread};
 use crate::obs::{Obs, ev};
 use crate::output::CmdResult;
 use crate::retention::Retention;
 use crate::signal::{STOP, install_signals};
-use crate::time::now_ns;
 
 /// How long the recorder waits for the write lock. Short: waiting stops
 /// sampling, and a recorder that stops sampling reports its own stall.
@@ -40,14 +39,14 @@ impl WriteState {
     /// in `rows` for the next call. On a real storage failure (disk full, I/O
     /// error) they are dropped and counted, and retries back off 1s→60s: the
     /// recorder stays alive and honest, and the error is printed per attempt.
-    fn try_insert(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &mut Vec<(i64, Obs)>) {
+    fn try_insert(&mut self, conn: &mut Connection, session: &mut Session, rows: &mut Vec<(i64, Obs)>) {
         let now = Instant::now();
         if now < self.retry_at {
             if self.lock_wait { self.cap_pending(rows); } else { self.drop_rows(rows); }
             return;
         }
         let counters = self.pending_counters.take();
-        match insert_batch(conn, session, origin, rows, counters) {
+        match insert_batch(conn, session, rows, counters) {
             Ok(n) => {
                 self.inserted += n as u64;
                 self.backoff = Duration::from_secs(1);
@@ -71,9 +70,9 @@ impl WriteState {
         }
     }
     /// Last write of a session: wait out a lock, and count what still fails.
-    fn insert_final(&mut self, conn: &mut Connection, session: i64, origin: Instant, rows: &mut Vec<(i64, Obs)>) {
+    fn insert_final(&mut self, conn: &mut Connection, session: &mut Session, rows: &mut Vec<(i64, Obs)>) {
         if self.lock_wait { self.retry_at = Instant::now(); }
-        self.try_insert(conn, session, origin, rows);
+        self.try_insert(conn, session, rows);
         self.drop_rows(rows);
     }
     fn drop_rows(&mut self, rows: &mut Vec<(i64, Obs)>) {
@@ -86,8 +85,8 @@ impl WriteState {
         rows.drain(..excess);
     }
 }
-/// Database size per stored row, indexes included: 499 MB for 3.5M rows.
-const BYTES_PER_ROW: u64 = 140;
+/// Database size per stored row, everything included: 129 MB for 3.8M rows.
+const BYTES_PER_ROW: u64 = 34;
 /// Never rotate by size before this many rows (about 2 minutes), so a tiny
 /// --max-db-mb doesn't turn into a new session every second.
 const MIN_ROTATE_ROWS: u64 = 10_000;
@@ -111,13 +110,12 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
         Ok(_) => {}
         Err(e) => log_err!("could not reconcile previous sessions (continuing): {e}"),
     }
-    conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION])?;
-    let mut session = conn.last_insert_rowid();
+    let mut session = Session::start(&conn)?;
     conn.busy_timeout(RECORD_BUSY_WAIT)?;
     // In the background, like after a rotation: a VACUUM of a big database must
     // not delay the first samples after login.
     let mut retention = Retention::spawn(&db_path, keep_sessions, max_db_bytes);
-    let mut origin = Instant::now();
+    let mut origin = session.origin;
     let (tx, rx) = sync_channel::<EventMsg>(1024);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let _hypr = std::thread::spawn({ let d = dropped.clone(); let tx = tx.clone(); move || hypr_thread(tx, d) });
@@ -146,7 +144,7 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
     // checked_add: a huge --seconds overflows Instant and would panic. No
     // deadline is the honest reading of "longer than the clock can count".
     let deadline = seconds.and_then(|s| origin.checked_add(Duration::from_secs(s)));
-    log_out!("recording session={session} db={} (Ctrl-C to stop; echest --help for commands)", db_path.display());
+    log_out!("recording session={} db={} (Ctrl-C to stop; echest --help for commands)", session.id, db_path.display());
 
     while !STOP.load(Ordering::SeqCst) {
         if deadline.is_some_and(|d| Instant::now() >= d) { break; }
@@ -159,18 +157,17 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
         if (too_big || rotate_at.is_some_and(|t| Instant::now() >= t)) && retention.as_ref().is_none_or(Retention::is_finished) {
             // Open the new session first. If that fails (locked, disk full),
             // keep using the current one and retry later instead of exiting.
-            match conn.execute("INSERT INTO sessions(started_at_unix_ns,schema_version) VALUES(?1,?2)", params![now_ns(), SCHEMA_VERSION]) {
+            match Session::start(&conn) {
                 Err(e) if is_locked(&e) => {
                     rotate_at = Some(Instant::now() + FLUSH_INTERVAL);
                     size_retry_at = Instant::now() + FLUSH_INTERVAL;
                 }
                 Err(e) => {
-                    log_err!("cannot start a new session (continuing in session {session}): {e}");
+                    log_err!("cannot start a new session (continuing in session {}): {e}", session.id);
                     rotate_at = Some(Instant::now() + Duration::from_secs(60));
                     size_retry_at = Instant::now() + Duration::from_secs(60);
                 }
-                Ok(_) => {
-                    let next_session = conn.last_insert_rowid();
+                Ok(next_session) => {
                     conn.busy_timeout(SETUP_BUSY_WAIT)?;
                     let now_elapsed = origin.elapsed().as_nanos() as i64;
                     pending.extend(drain_events(&rx, origin));
@@ -181,14 +178,14 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
                     }
                     pending.extend(collect_if_due(&mut sched, &mut state).into_iter().map(|o| (now_elapsed, o)));
                     pending.push((now_elapsed, ev("session_rotated", "core", format!("reason={}", if too_big { "size" } else { "age" }))));
-                    writes.insert_final(&mut conn, session, origin, &mut pending);
+                    writes.insert_final(&mut conn, &mut session, &mut pending);
                     // A failed close must not kill the recorder either: the row
                     // stays OPEN, which is honest.
-                    if let Err(e) = finish_session(&conn, session, (d - dropped_baseline) + writes.dropped, writes.inserted) {
+                    if let Err(e) = finish_session(&conn, session.id, (d - dropped_baseline) + writes.dropped, writes.inserted) {
                         log_err!("session close error (continuing): {e}");
                     }
                     session = next_session;
-                    origin = Instant::now();
+                    origin = session.origin;
                     rotate_at = origin.checked_add(rotate_after);
                     state = CollectState::default();
                     writes = WriteState::new();
@@ -196,7 +193,7 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
                     last_checkpoint = Instant::now();
                     last_flush = Instant::now();
                     retention = Retention::spawn(&db_path, keep_sessions, max_db_bytes);
-                    log_out!("session rotated: recording session={session}");
+                    log_out!("session rotated: recording session={}", session.id);
                 }
             }
             conn.busy_timeout(RECORD_BUSY_WAIT)?;
@@ -239,7 +236,7 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
         let el = origin.elapsed().as_nanos() as i64;
         pending.extend(collected.into_iter().map(|o| (el, o)));
         if last_flush.elapsed() >= FLUSH_INTERVAL && !pending.is_empty() {
-            writes.try_insert(&mut conn, session, origin, &mut pending);
+            writes.try_insert(&mut conn, &mut session, &mut pending);
             last_flush = Instant::now();
         }
     }
@@ -254,17 +251,17 @@ pub fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<
     // Retention holds the write lock the last rows need, so it goes first.
     if let Some(r) = retention.take() { r.finish(); }
     conn.busy_timeout(SETUP_BUSY_WAIT)?;
-    writes.insert_final(&mut conn, session, origin, &mut tail);
+    writes.insert_final(&mut conn, &mut session, &mut tail);
     let total_dropped = dropped.load(Ordering::Relaxed);
     let session_dropped = total_dropped - dropped_baseline;
     // Built after the tail insert, so it reports what actually landed.
     let stopped = ev("recorder_stopped", "core", format!("inserted={} dropped_events={session_dropped} storage_dropped={}", writes.inserted, writes.dropped));
-    writes.insert_final(&mut conn, session, origin, &mut vec![(origin.elapsed().as_nanos() as i64, stopped)]);
+    writes.insert_final(&mut conn, &mut session, &mut vec![(origin.elapsed().as_nanos() as i64, stopped)]);
     let inserted = writes.inserted;
     let all_dropped = session_dropped + writes.dropped;
-    let close = finish_session(&conn, session, all_dropped, inserted);
+    let close = finish_session(&conn, session.id, all_dropped, inserted);
     if close.is_ok() { optimize(&conn); }
-    log_out!("stopped session={session} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", writes.dropped, STOP.load(Ordering::SeqCst));
+    log_out!("stopped session={} inserted={inserted} dropped_events={session_dropped} storage_dropped={} interrupted={}", session.id, writes.dropped, STOP.load(Ordering::SeqCst));
     close?; // systemd/scripts must see a failed close, after the honest summary
     Ok(())
 }

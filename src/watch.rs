@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use rusqlite::params;
 use crate::analysis::{cpu_totals, peak_rates};
-use crate::db::{latest_session, open_db_readonly};
+use crate::db::{readings_sql, latest_session, open_db_readonly};
 use crate::output::printable;
 use crate::signal::{STOP, install_signals};
 use crate::time::{fmt_time, now_ns};
@@ -28,7 +28,7 @@ pub fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // CPU: last ~20 aggregate samples, busy% of final interval.
             let mut cpu_rows: Vec<(i64, String, f64)> = Vec::new();
             {
-                let mut st = conn.prepare_cached("SELECT elapsed_ns,metric,value FROM metrics WHERE session_id=?1 AND metric LIKE 'cpu.%_ticks' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 200")?;
+                let mut st = conn.prepare_cached(&(readings_sql("s.elapsed_ns,n.metric,s.value", "metric GLOB 'cpu.*_ticks'", "") + " DESC LIMIT 200"))?;
                 let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))?;
                 for r in rows { cpu_rows.push(r?); }
             }
@@ -39,7 +39,8 @@ pub fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let (dt, di) = (pts[pts.len() - 1].1 .0 - pts[pts.len() - 2].1 .0, pts[pts.len() - 1].1 .1 - pts[pts.len() - 2].1 .1);
                 if dt > 0.0 { out += &format!("cpu busy (last interval) {:.1}%\n", (dt - di) / dt * 100.0); }
             }
-            let mut mem_st = conn.prepare_cached("SELECT (SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.available_bytes' AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 1),(SELECT value FROM metrics WHERE session_id=?1 AND metric='mem.total_bytes' ORDER BY elapsed_ns DESC LIMIT 1)")?;
+            let mut mem_st = conn.prepare_cached(&format!("SELECT ({} DESC LIMIT 1),({} DESC LIMIT 1)",
+                readings_sql("s.value", "metric='mem.available_bytes'", ""), readings_sql("s.value", "metric='mem.total_bytes'", "")))?;
             if let Ok((avail, total)) = mem_st.query_row(params![session], |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<f64>>(1)?))) {
                 if let (Some(a), Some(t)) = (avail, total) {
                     if t > 0.0 { out += &format!("memory available {:.1}%\n", a / t * 100.0); }
@@ -48,7 +49,7 @@ pub fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             // Disk: peaks over just the recent window.
             let mut drows: Vec<(String, String, i64, f64)> = Vec::new();
             {
-                let mut st = conn.prepare_cached("SELECT labels,metric,elapsed_ns,value FROM metrics WHERE session_id=?1 AND metric IN ('disk.read_bytes','disk.write_bytes') AND value IS NOT NULL ORDER BY elapsed_ns DESC LIMIT 400")?;
+                let mut st = conn.prepare_cached(&(readings_sql("n.labels,n.metric,s.elapsed_ns,s.value", "metric IN ('disk.read_bytes','disk.write_bytes')", "") + " DESC LIMIT 400"))?;
                 let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?)))?;
                 for r in rows { drows.push(r?); }
             }

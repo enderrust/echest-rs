@@ -34,6 +34,13 @@ ECHEST_SED=$(printf '%s\n' "$ECHEST_BIN" | sed 's/[\\&|]/\\&/g')
 sed -i "s|^ExecStart=%h/.cargo/bin/echest|ExecStart=${ECHEST_SED}|" "$UNIT_DIR/echest.service"
 
 systemctl --user daemon-reload
+# Convert an older database here, where it is visible, rather than in the
+# service. The running recorder holds the database lock, so stop it first.
+DB="$HOME/.local/share/echest/echest.db"
+if [ -f "$DB" ]; then
+    systemctl --user stop echest 2>/dev/null || true
+    "$ECHEST_BIN" upgrade --db "$DB"
+fi
 systemctl --user enable --now echest
 # `enable --now` does not restart an already-running unit, so a re-run after
 # updating would leave the old binary/unit running. Restart unconditionally.

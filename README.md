@@ -78,6 +78,7 @@ time. The GIF above shows the same recording.
 | `echest status` | List sessions; `--integrity` checks the database |
 | `echest export` | Copy one session into its own `.db` file |
 | `echest prune --keep-sessions N` | Delete all but the newest N sessions |
+| `echest upgrade --db FILE` | Convert an export or backup from an older version |
 
 Queries use the latest session unless you pass `--session ID`. Times are in UTC.
 Run `echest --help` for every flag, and press `?` in the TUI for its keys.
@@ -114,8 +115,9 @@ service, see [docs/install.md](docs/install.md#storage).
 
 Echest reads `/proc` and `/sys` directly, follows Hyprland's event socket, and
 runs one `journalctl --follow` process for warnings. Samples are written about
-once a second to SQLite in WAL mode. Process counters are stored only when they
-change, which keeps idle periods small. If a write fails, Echest retries with a
+once a second to SQLite in WAL mode. Each metric name is stored once per
+session and process counters only when they change, so a day of recording takes
+about 250 MB. If a write fails, Echest retries with a
 growing delay and counts what it lost.
 
 ## Development

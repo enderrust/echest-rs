@@ -693,3 +693,28 @@ fn no_journal_leaves_journalctl_alone() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A recorder started on a version 1 database converts it and carries on.
+#[test]
+fn recorder_upgrades_an_old_database() {
+    let db = tmp("oldformat");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("
+        CREATE TABLE sessions(id INTEGER PRIMARY KEY, started_at_unix_ns INTEGER NOT NULL, ended_at_unix_ns INTEGER, schema_version INTEGER NOT NULL);
+        CREATE TABLE metrics(id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
+          metric TEXT NOT NULL, value REAL, unit TEXT NOT NULL DEFAULT '', quality TEXT NOT NULL DEFAULT 'ok', labels TEXT NOT NULL DEFAULT '');
+        CREATE TABLE events(id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL, wall_unix_ns INTEGER NOT NULL,
+          kind TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '');
+        INSERT INTO sessions VALUES(1,1000,2000,1);
+        INSERT INTO metrics(session_id,elapsed_ns,wall_unix_ns,metric,value) VALUES(1,5,1005,'mem.total_bytes',77);
+        PRAGMA user_version=1;").unwrap();
+    drop(conn);
+    let q = Command::new(bin()).args(["status", "--db", &db]).output().unwrap();
+    assert!(!q.status.success() && String::from_utf8_lossy(&q.stderr).contains("echest upgrade"));
+    let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let t = Command::new(bin()).args(["timeline", "--db", &db, "--session", "1"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&t.stdout).contains("mem.total_bytes=77"), "old readings must survive: {}", String::from_utf8_lossy(&t.stdout));
+    let s = Command::new(bin()).args(["status", "--db", &db, "--integrity"]).output().unwrap();
+    let s = String::from_utf8_lossy(&s.stdout);
+    assert!(s.contains("integrity_check=ok") && s.contains("session=2"), "{s}");
+}

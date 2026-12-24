@@ -10,6 +10,10 @@ This builds a release binary, installs it to `~/.cargo/bin`, installs the
 service to `~/.config/systemd/user/`, then enables and restarts it. To update,
 run `git pull` and then the script again.
 
+If a new version changes the database format, the script converts your
+recordings once. An interrupted conversion leaves them as they were. Older
+versions of Echest can't read the new format.
+
 The service starts when you log in. To start it at boot and keep it running
 after you log out, enable lingering once:
 

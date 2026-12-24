@@ -29,6 +29,7 @@ mod signal;
 mod status;
 mod time;
 mod timeline;
+mod upgrade;
 mod watch;
 #[cfg(feature = "tui")]
 mod tui;
@@ -48,7 +49,7 @@ use crate::status::cmd_status;
 use crate::timeline::{TimelineFilter, cmd_timeline};
 use crate::watch::cmd_watch;
 
-const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N] [--no-journal]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
+const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export|upgrade> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N] [--no-journal]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]\n  upgrade [--db PATH]";
 #[cfg(feature = "tui")]
 const USAGE_TUI: &str = "\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 const DEFAULT_ROTATE_SECONDS: u64 = 86_400; // rotate sessions daily by default
@@ -183,6 +184,7 @@ fn main() {
             with_stdout(|out| cmd_freeze(&db, session, gap, out))
         }
         "prune" => { validate_args(&args, &["db", "keep-sessions"]); cmd_prune(&db, required_keep_sessions(&args)) }
+        "upgrade" => { validate_args(&args, &["db"]); upgrade::cmd_upgrade(&db) }
         "watch" => { validate_args(&args, &["db"]); cmd_watch(&db) }
         #[cfg(feature = "tui")]
         "tui" => {
