@@ -95,7 +95,8 @@ lines.
 
 **Journal messages are saved word for word.** They can include your hostname,
 file paths, or anything else a program logged, so check an exported session
-before you share it.
+before you share it. To leave them out, record with `--no-journal`; for the
+service, see [docs/install.md](docs/install.md#storage).
 
 ## Limitations
 

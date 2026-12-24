@@ -44,8 +44,8 @@ service file to the path printed by `command -v echest`.
 ## Storage
 
 The service keeps up to 20 past sessions, starts a new one every 24 hours or
-128 MB, and deletes the oldest once the database passes 512 MB. To change this, edit the flags on
-`ExecStart` in the installed service file. The install script overwrites that
+128 MB, and deletes the oldest once the database passes 512 MB. To change this, or to add
+`--no-journal`, edit the flags on `ExecStart` in the installed service file. The install script overwrites that
 file, so reapply your changes after updating.
 
 `echest prune` cannot run while the recorder does. Stop it first:

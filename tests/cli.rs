@@ -673,3 +673,22 @@ fn first_run_creates_a_private_directory() {
     assert_eq!(mode(&dir.join("echest.db")), 0o600);
     let _ = std::fs::remove_dir_all(&home);
 }
+#[test]
+fn no_journal_leaves_journalctl_alone() {
+    // A fake journalctl that logs one line, so the result doesn't depend on the system.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("echest-test-{}-fakejournal", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("journalctl");
+    std::fs::write(&fake, "#!/bin/sh\necho secret-line\nexec /bin/sleep 5\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (flags, expected) in [(&[][..], true), (&["--no-journal"][..], false)] {
+        let db = tmp(if expected { "journal-on" } else { "journal-off" });
+        let out = Command::new(bin()).args(["record", "--db", &db, "--seconds", "2"]).args(flags).env("PATH", &dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let t = Command::new(bin()).args(["timeline", "--db", &db, "--kind", "journal"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&t.stdout).contains("secret-line"), expected, "{flags:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

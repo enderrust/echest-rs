@@ -899,7 +899,7 @@ fn acquire_db_lock(db_path: &Path) -> Result<std::fs::File, Box<dyn std::error::
     }
     Ok(lock_file)
 }
-fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>, rotate_after: Duration, max_db_bytes: u64) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>, rotate_after: Duration, max_db_bytes: u64, journal: bool) -> CmdResult {
     install_signals();
     // main() makes a closed pipe fatal for query commands. The recorder must
     // survive one: under systemd, stdout is a socket that journald can close.
@@ -923,7 +923,9 @@ fn cmd_record(db_path: PathBuf, seconds: Option<u64>, keep_sessions: Option<i64>
     let (tx, rx) = sync_channel::<EventMsg>(1024);
     let dropped = std::sync::Arc::new(AtomicU64::new(0));
     let _hypr = std::thread::spawn({ let d = dropped.clone(); let tx = tx.clone(); move || hypr_thread(tx, d) });
-    let _journal = std::thread::spawn({ let d = dropped.clone(); move || journal_thread(tx, d) });
+    // `tx` moves into one of the two branches: the channel must close only when
+    // every reader is gone.
+    let _journal = journal.then(|| { let d = dropped.clone(); std::thread::spawn(move || journal_thread(tx, d)) });
     // Reader threads are never joined: process exit / duration end terminates
     // them; STOP is only checked on reconnect.
 
@@ -1877,7 +1879,7 @@ fn cmd_export(path: &Path, want: Option<i64>, out: Option<PathBuf>) -> Result<()
 }
 
 // ---------- CLI (std args; shortcut: add clap only if parsing outgrows this) ----------
-const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
+const USAGE: &str = "echest <record|status|timeline|report|freeze|prune|watch|export> [options]  (no subcommand = record)\n  record  [--db PATH] [--seconds N] [--keep-sessions N] [--rotate-seconds N] [--max-db-mb N] [--no-journal]\n  status  [--db PATH] [--json] [--integrity]\n  timeline [--db PATH] [--session ID] [--limit N] [--json] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]\n  report  [--db PATH] [--session ID]\n  freeze  [--db PATH] [--session ID] [--gap-seconds N]\n  prune   [--db PATH] --keep-sessions N\n  watch   [--db PATH]\n  export  [--db PATH] [--session ID] [--out PATH]";
 #[cfg(feature = "tui")]
 const USAGE_TUI: &str = "\n  tui     [--db PATH] [--session ID] [--since SEC] [--until SEC] [--metric NAME] [--kind NAME]";
 const DEFAULT_ROTATE_SECONDS: u64 = 86_400; // rotate sessions daily by default
@@ -1989,11 +1991,11 @@ fn main() {
     let session = opt_parsed(&args, "--session");
     let res = match args[1].as_str() {
         "record" => {
-            validate_args(&args, &["db", "seconds", "keep-sessions", "rotate-seconds", "max-db-mb"]);
+            validate_args(&args, &["db", "seconds", "keep-sessions", "rotate-seconds", "max-db-mb", "no-journal"]);
             let rotate_seconds = opt_parsed::<u64>(&args, "--rotate-seconds").unwrap_or(DEFAULT_ROTATE_SECONDS);
             if rotate_seconds == 0 { usage_err("--rotate-seconds must be > 0"); }
             let max_db_mb = opt_parsed::<u64>(&args, "--max-db-mb").unwrap_or(DEFAULT_MAX_DB_MB);
-            cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args), Duration::from_secs(rotate_seconds), max_db_mb.saturating_mul(1024 * 1024))
+            cmd_record(db, opt_parsed(&args, "--seconds"), opt_keep_sessions(&args), Duration::from_secs(rotate_seconds), max_db_mb.saturating_mul(1024 * 1024), !args.iter().any(|a| a == "--no-journal"))
         }
         "status" => { validate_args(&args, &["db", "json", "integrity"]); with_stdout(|out| cmd_status(&db, args.iter().any(|a| a == "--json"), args.iter().any(|a| a == "--integrity"), out)) }
         "timeline" => {
