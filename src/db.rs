@@ -142,7 +142,9 @@ pub fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::E
     if !path.is_file() {
         return Err(format!("database not found: {}", path.display()).into());
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    // NO_MUTEX: a Connection is only ever used by one thread at a time, and the
+    // lock around every column read is a tenth of a big query.
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| format!("cannot open database {} read-only ({e}); if this is a WAL copy without its -shm file on read-only media, copy db+wal+shm to a writable directory first", path.display()))?;
     conn.execute_batch("PRAGMA busy_timeout=5000;")?;
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
