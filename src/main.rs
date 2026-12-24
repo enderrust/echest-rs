@@ -1313,28 +1313,18 @@ fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdRes
             }
         }
     }
-    // Top processes by cpu_ticks delta (pid+starttime identity).
-    // Identity is pid+starttime (never comm: a rename/exec must not split the process).
-    let mut first: HashMap<String, f64> = Default::default();
-    let mut last: HashMap<String, (f64, String)> = Default::default();
-    let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
-    let rows = st.query_map(params![session], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
-    for r in rows {
-        let (l, v) = r?;
-        let key = match (label_value(&l, "pid"), label_value(&l, "starttime")) {
-            (Some(p), Some(s)) => format!("pid={p} starttime={s}"),
-            _ => l.clone(),
-        };
-        let comm = label_value(&l, "comm").unwrap_or("?").to_string();
-        first.entry(key.clone()).or_insert(v);
-        last.insert(key, (v, comm));
+    let mut procs = ProcCpu::default();
+    {
+        let mut st = conn.prepare("SELECT payload FROM events WHERE session_id=?1 AND kind='process_start'")?;
+        let mut rows = st.query(params![session])?;
+        while let Some(r) = rows.next()? { procs.started(r.get_ref(0)?.as_str()?); }
+        let mut st = conn.prepare("SELECT labels,value FROM metrics WHERE session_id=?1 AND metric='process.cpu_ticks' AND value IS NOT NULL ORDER BY elapsed_ns")?;
+        let mut rows = st.query(params![session])?;
+        while let Some(r) = rows.next()? { procs.sample(r.get_ref(0)?.as_str()?, r.get(1)?); }
     }
-    drop(st);
-    let mut deltas: Vec<_> = last.iter().map(|(k, (v, c))| (v - first.get(k).copied().unwrap_or(*v), k, c)).filter(|(d, _, _)| *d > 0.0).collect();
-    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    outln!(out, "\n## Top processes by CPU ticks delta (identity=pid+starttime)");
-    for (d, k, comm) in deltas.iter().take(10) {
-        outln!(out, "{comm} [{k}]: +{d:.0} ticks");
+    outln!(out, "\n## Top processes by CPU ticks used (identity=pid+starttime)");
+    for (comm, (pid, starttime), ticks) in procs.top(10) {
+        outln!(out, "{comm} [pid={pid} starttime={starttime}]: +{ticks:.0} ticks");
     }
     outln!(out, "\n## Events");
     let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
@@ -1661,6 +1651,46 @@ impl Retention {
         let _ = self.thread.join();
     }
 }
+/// CPU ticks each process used during a session, from its cumulative counter.
+/// Keyed by pid+starttime, never by name: exec and renames must not split one.
+#[derive(Default)]
+struct ProcCpu {
+    // (first, latest) counter value and latest name
+    seen: HashMap<(i64, i64), (f64, f64, String)>,
+    // Processes with a process_start event: their counter began at 0 while we
+    // were recording, so what they used before the first sample counts too.
+    started: HashSet<(i64, i64)>,
+}
+impl ProcCpu {
+    fn key(labels: &str) -> Option<(i64, i64)> {
+        Some((label_value(labels, "pid")?.parse().ok()?, label_value(labels, "starttime")?.parse().ok()?))
+    }
+    /// Payload of a process_start event.
+    fn started(&mut self, payload: &str) { self.started.extend(Self::key(payload)); }
+    /// One process.cpu_ticks row; rows must come in time order.
+    fn sample(&mut self, labels: &str, ticks: f64) {
+        let Some(key) = Self::key(labels) else { return };
+        let comm = label_value(labels, "comm").unwrap_or("?");
+        match self.seen.entry(key) {
+            Entry::Vacant(e) => { e.insert((ticks, ticks, comm.to_string())); }
+            Entry::Occupied(mut e) => {
+                let v = e.get_mut();
+                v.1 = ticks;
+                if v.2 != comm { v.2 = comm.to_string(); }
+            }
+        }
+    }
+    /// The `n` busiest processes: (name, key, ticks used), most first.
+    fn top(&self, n: usize) -> Vec<(&str, (i64, i64), f64)> {
+        let mut all: Vec<_> = self.seen.iter()
+            .map(|(k, (first, last, comm))| (comm.as_str(), *k, last - if self.started.contains(k) { 0.0 } else { *first }))
+            .filter(|(_, _, used)| *used > 0.0).collect();
+        all.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+        all.truncate(n);
+        all
+    }
+}
+/// Value of `key` in a "k=v k=v" label or payload string.
 fn label_value<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
     let prefix = format!("{key}=");
     labels.split_whitespace().find_map(|tok| tok.strip_prefix(&prefix))
@@ -2063,6 +2093,16 @@ mod tests {
         assert!(out.iter().any(|o| matches!(o, Obs::Event { kind, payload, .. } if kind == "process_exit" && payload.ends_with("comm=old"))), "reused pid must report the old process as gone");
         assert!(!state.procs.contains_key(&(me, real.1 - 1)));
         assert_ne!(state.procs[&real], "before-exec");
+    }
+    #[test]
+    fn proc_cpu_counts_from_the_start_of_new_processes() {
+        let mut p = ProcCpu::default();
+        p.sample("pid=1 starttime=5 comm=old", 1000.0); // ran before the session
+        p.sample("pid=1 starttime=5 comm=old", 1010.0);
+        p.started("pid=2 starttime=9 comm=sh");
+        p.sample("pid=2 starttime=9 comm=sh", 197.0); // 197 ticks before the first scan
+        p.sample("pid=2 starttime=9 comm=build", 596.0); // exec renamed it: still one process
+        assert_eq!(p.top(5), vec![("build", (2, 9), 596.0), ("old", (1, 5), 10.0)]);
     }
     #[test]
     fn meminfo_bytes() {

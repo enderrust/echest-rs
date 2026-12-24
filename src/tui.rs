@@ -2,7 +2,7 @@
 //! Shortcut: no ratatui/crossterm — ANSI escapes + termios raw mode via the
 //! already-vendored libc. Upgrade only if this stops being enough.
 
-use crate::{cpu_totals, fmt_time, label_value, latest_session, load_timeline, now_ns, open_db_readonly, peak_rates, TimelineFilter, TimelineRow};
+use crate::{cpu_totals, fmt_time, latest_session, load_timeline, now_ns, open_db_readonly, peak_rates, ProcCpu, TimelineFilter, TimelineRow};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -333,7 +333,7 @@ struct Summary {
     cpu_peak: Option<(f64, i64)>,      // (% busy, elapsed_ns)
     mem_min: Option<(f64, i64)>,       // (% available, elapsed_ns)
     disk_peak: Option<(String, f64, i64)>, // (dev, MB/s, elapsed_ns) write peak
-    top_procs: Vec<(String, f64)>,   // (comm, cpu ticks delta), desc, max 3
+    top_procs: Vec<(String, f64)>,   // (comm, cpu ticks used), desc, max 3
     cpu_buckets: Vec<f64>,
 }
 /// One pass over CPU counter rows, shared by peak, buckets and severity.
@@ -399,17 +399,12 @@ fn summarize_with_cpu(rows: &[TimelineRow], cpu: &CpuSeries) -> Summary {
     let disk_peak = peaks.iter().filter(|((_, m), _)| m == "disk.write_bytes")
         .max_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal).then(b.0 .0.len().cmp(&a.0 .0.len())))
         .map(|((dev, _), (rate, el))| (dev.clone(), *rate / 1e6, *el));
-    // Top process by cpu delta.
-    let mut first: HashMap<String, f64> = Default::default();
-    let mut last: HashMap<String, f64> = Default::default();
+    let mut procs = ProcCpu::default();
     for r in rows {
-        if r.is_metric && r.name == "process.cpu_ticks" {
-            if let Some(v) = r.value { first.entry(r.labels.clone()).or_insert(v); last.insert(r.labels.clone(), v); }
-        }
+        if !r.is_metric && r.name == "process_start" { procs.started(&r.payload); }
+        else if r.is_metric && r.name == "process.cpu_ticks" { if let Some(v) = r.value { procs.sample(&r.labels, v); } }
     }
-    let mut deltas: Vec<(f64, String)> = last.iter().map(|(k, v)| (v - first.get(k).copied().unwrap_or(*v), k.clone())).filter(|(d, _)| *d > 0.0).collect();
-    deltas.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let top_procs: Vec<(String, f64)> = deltas.iter().take(3).map(|(d, k)| (label_value(k, "comm").unwrap_or("?").to_string(), *d)).collect();
+    let top_procs: Vec<(String, f64)> = procs.top(3).into_iter().map(|(comm, _, used)| (comm.to_string(), used)).collect();
     Summary { duration_s, cpu_peak, mem_min, disk_peak, top_procs, cpu_buckets: cpu_buckets_from(cpu) }
 }
 #[cfg(test)]
