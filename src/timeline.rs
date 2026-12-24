@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 use rusqlite::Connection;
-use crate::db::{latest_session, open_db_readonly};
+use crate::db::{latest_session, open_snapshot};
 use crate::output::{CmdResult, json_escape, json_num, printable};
 use crate::time::fmt_time;
 
@@ -71,7 +71,7 @@ pub fn load_timeline(conn: &Connection, session: i64, limit: usize, newest: bool
 }
 /// Print the first `limit` matching rows as text or JSON.
 pub fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, filter: &TimelineFilter, out: &mut impl Write) -> CmdResult {
-    let conn = open_db_readonly(path)?;
+    let conn = open_snapshot(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 {
         outln!(out, "{}", if json { "[]" } else { "no sessions" });

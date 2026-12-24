@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
-use crate::db::open_db_readonly;
+use crate::db::open_snapshot;
 use crate::output::{CmdResult, json_escape};
 use crate::time::fmt_time;
 
 /// List sessions; with `full_integrity` also check the whole file.
 pub fn cmd_status(path: &Path, json: bool, full_integrity: bool, out: &mut impl Write) -> CmdResult {
-    let conn = open_db_readonly(path)?;
+    let conn = open_snapshot(path)?;
     // Integrity scans read every page (full) or most of it (quick): a routine
     // status probe must not pay that on a large DB. Only --integrity runs one.
     let integ: String = if full_integrity {

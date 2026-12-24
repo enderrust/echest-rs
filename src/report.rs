@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use rusqlite::{Connection, params};
 use crate::analysis::{CpuByTime, DiskRates, ProcCpu, add_cpu};
-use crate::db::{latest_session, open_db_readonly};
+use crate::db::{latest_session, open_snapshot};
 use crate::output::{CmdResult, printable};
 use crate::time::fmt_time;
 
@@ -60,7 +60,7 @@ fn scan(conn: &Connection, session: i64) -> rusqlite::Result<Scan> {
 }
 /// Summarize one session.
 pub fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdResult {
-    let conn = open_db_readonly(path)?;
+    let conn = open_snapshot(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 { outln!(out, "no sessions"); return Ok(()); }
     let (started, ended): (i64, Option<i64>) = conn.query_row("SELECT started_at_unix_ns,ended_at_unix_ns FROM sessions WHERE id=?1", params![session], |r| Ok((r.get(0)?, r.get(1)?)))?;

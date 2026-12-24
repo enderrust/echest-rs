@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use rusqlite::params;
 use crate::analysis::{counter_delta, cpu_busy_in};
-use crate::db::{TickWalk, latest_session, open_db_readonly, series_ids};
+use crate::db::{TickWalk, latest_session, open_snapshot, series_ids};
 use crate::output::CmdResult;
 use crate::time::fmt_time;
 
@@ -39,7 +39,7 @@ fn pressure_runs(samples: &[(i64, f64)], min_ns: i64, gap_ns: i64) -> Vec<(i64, 
 /// Suspend shows up as neither: elapsed_ns comes from CLOCK_MONOTONIC, which
 /// stops while the machine sleeps.
 pub fn cmd_freeze(path: &Path, session: Option<i64>, gap_seconds: i64, out: &mut impl Write) -> CmdResult {
-    let conn = open_db_readonly(path)?;
+    let conn = open_snapshot(path)?;
     let session = latest_session(&conn, session)?;
     if session == 0 { outln!(out, "no sessions"); return Ok(()); }
     // +0.5s tolerance: the 1s collector has scheduling jitter and a nominal

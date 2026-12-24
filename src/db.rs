@@ -154,6 +154,14 @@ pub fn open_db_readonly(path: &Path) -> Result<Connection, Box<dyn std::error::E
     }
     Ok(conn)
 }
+/// `open_db_readonly` for a command that queries once and exits: everything it
+/// reads is one snapshot, however much is recorded meanwhile. It also saves
+/// taking and releasing the file lock for every single lookup.
+pub fn open_snapshot(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    let conn = open_db_readonly(path)?;
+    conn.execute_batch("BEGIN;")?;
+    Ok(conn)
+}
 /// Rows per INSERT; times the columns this stays far below SQLITE_MAX_VARIABLE_NUMBER.
 const INSERT_CHUNK: usize = 100;
 /// "(?1,?2),(?3,?4)": placeholders for `n` rows of `cols` columns.
