@@ -1080,6 +1080,11 @@ fn json_escape(s: &str) -> String {
     }
     o
 }
+/// Text for a terminal. Process names, window classes and journal lines come
+/// from other programs; a raw ESC in one could rewrite the user's screen.
+fn printable(s: &str) -> Cow<'_, str> {
+    if s.chars().any(char::is_control) { s.replace(char::is_control, "\u{FFFD}").into() } else { s.into() }
+}
 /// JSON number or null: SQLite can store +inf/NaN, which would be invalid JSON.
 fn json_num(v: Option<f64>) -> String {
     match v { Some(x) if x.is_finite() => format!("{x}"), _ => "null".into() }
@@ -1233,11 +1238,15 @@ fn cmd_timeline(path: &Path, session: Option<i64>, limit: usize, json: bool, fil
             } else {
                 format!("EVENT {} src={} {}", r.name, r.source, r.payload)
             };
+            let text = printable(&text);
             outln!(out, "+{:>6}.{:<03}s {} {}", r.elapsed / 1_000_000_000, (r.elapsed % 1_000_000_000) / 1_000_000, fmt_time(r.wall), text);
         }
     }
     Ok(())
 }
+/// Limits that keep a report of a day-long session readable.
+const REPORT_MAX_FLAGS: usize = 50;
+const REPORT_MAX_EVENTS: i64 = 100;
 fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdResult {
     let conn = open_db_readonly(path)?;
     let session = latest_session(&conn, session)?;
@@ -1261,17 +1270,27 @@ fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdRes
         cpu_totals(rows)?
     };
     let pts: Vec<_> = by_t.iter().collect();
-    outln!(out, "\n## Derived CPU busy% (from counter deltas; intervals >50% busy flagged; correlations, not proven cause)");
+    outln!(out, "\n## Derived CPU busy% (from counter deltas; periods >50% busy flagged; correlations, not proven cause)");
     let mut sum = 0.0; let mut cnt = 0; let mut maxbusy = 0.0f64;
+    let mut busy_runs: Vec<(i64, i64, f64)> = Vec::new(); // (from, to, peak): a line per second would bury the report
     for w in pts.windows(2) {
         let (dt, di) = (w[1].1 .0 - w[0].1 .0, w[1].1 .1 - w[0].1 .1);
         if dt > 0.0 {
             // iowait may decrease (proc(5)) and counters can reset: clamp.
             let busy = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
             sum += busy; cnt += 1; maxbusy = maxbusy.max(busy);
-            if busy > 50.0 { outln!(out, "FLAG cpu_busy={busy:.1}% at +{:.0}s", w[1].0 / 1_000_000_000); }
+            if busy > 50.0 {
+                match busy_runs.last_mut() {
+                    Some(run) if run.1 == *w[0].0 => { run.1 = *w[1].0; run.2 = run.2.max(busy); }
+                    _ => busy_runs.push((*w[0].0, *w[1].0, busy)),
+                }
+            }
         }
     }
+    for (from, to, peak) in busy_runs.iter().take(REPORT_MAX_FLAGS) {
+        outln!(out, "FLAG cpu_busy={peak:.1}% peak from +{}s to +{}s", from / 1_000_000_000, to / 1_000_000_000);
+    }
+    if busy_runs.len() > REPORT_MAX_FLAGS { outln!(out, "... {} more busy periods", busy_runs.len() - REPORT_MAX_FLAGS); }
     if cnt > 0 { outln!(out, "cpu busy avg={:.1}% max_interval={maxbusy:.1}% intervals={cnt}", sum / cnt as f64); }
     // Memory low-water mark, with when it happened.
     // Latest non-null total (not the first sample): hotplug changes it, and a
@@ -1324,12 +1343,27 @@ fn cmd_report(path: &Path, session: Option<i64>, out: &mut impl Write) -> CmdRes
     }
     outln!(out, "\n## Top processes by CPU ticks used (identity=pid+starttime)");
     for (comm, (pid, starttime), ticks) in procs.top(10) {
-        outln!(out, "{comm} [pid={pid} starttime={starttime}]: +{ticks:.0} ticks");
+        outln!(out, "{} [pid={pid} starttime={starttime}]: +{ticks:.0} ticks", printable(comm));
     }
-    outln!(out, "\n## Events");
-    let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns")?;
-    let rows = st.query_map(params![session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
-    for r in rows { let (w, k, p) = r?; outln!(out, "{} EVENT {k} {p}", fmt_time(w)); }
+    outln!(out, "\n## Events (count per kind)");
+    let mut total = 0;
+    {
+        let mut st = conn.prepare("SELECT kind,COUNT(*) FROM events WHERE session_id=?1 GROUP BY kind ORDER BY COUNT(*) DESC,kind")?;
+        let mut rows = st.query(params![session])?;
+        while let Some(r) = rows.next()? {
+            let n: i64 = r.get(1)?;
+            total += n;
+            outln!(out, "{}: {n}", printable(r.get_ref(0)?.as_str()?));
+        }
+    }
+    if total > REPORT_MAX_EVENTS {
+        outln!(out, "\n## Latest {REPORT_MAX_EVENTS} of {total} events ('echest timeline --kind event' has them all)");
+    } else {
+        outln!(out, "\n## All events");
+    }
+    let mut st = conn.prepare("SELECT wall_unix_ns,kind,payload FROM (SELECT id,elapsed_ns,wall_unix_ns,kind,payload FROM events WHERE session_id=?1 ORDER BY elapsed_ns DESC,id DESC LIMIT ?2) ORDER BY elapsed_ns,id")?;
+    let rows = st.query_map(params![session, REPORT_MAX_EVENTS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    for r in rows { let (w, k, p) = r?; outln!(out, "{} EVENT {} {}", fmt_time(w), printable(&k), printable(&p)); }
     outln!(out, "\n## Limitations\n- Gaps show as unavailable/missing rows or OPEN session end; never read as zero.\n- process.* rows emit only on change; absence means unchanged, not unavailable.\n- process_snapshot at session start stands in for pre-existing processes (no per-process start events).\n- Correlations above do not prove causation.\n- No cmdline/env/window titles collected by default.");
     Ok(())
 }
@@ -1542,7 +1576,7 @@ fn cmd_watch(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             evs.reverse();
             out += "latest events:\n";
-            for (w, k, p) in &evs { out += &format!("  {} {k} {p}\n", fmt_time(*w)); }
+            for (w, k, p) in &evs { out += &format!("  {} {} {}\n", fmt_time(*w), printable(k), printable(p)); }
         }
         // Repaint in place (home + overwrite each line): the old full clear
         // every 2s flickered and destroyed scrollback/copyability.
@@ -2145,6 +2179,11 @@ mod tests {
         // A sample gap is a stall, not a slowdown, however bad the pressure was.
         assert!(pressure_runs(&[(0, 0.0), (8 * s, 65e5)], 3 * s, 3 * s + s / 2).is_empty());
         assert!(pressure_runs(&[], s, s).is_empty());
+    }
+    #[test]
+    fn printable_neutralizes_escapes() {
+        assert_eq!(printable("plain é"), "plain é");
+        assert_eq!(printable("a\x1b[2Jb"), "a\u{FFFD}[2Jb");
     }
     #[test]
     fn meminfo_bytes() {
