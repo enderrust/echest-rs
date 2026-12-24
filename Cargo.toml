@@ -3,7 +3,7 @@ name = "echest"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Local-first Linux incident recorder (prototype)"
+description = "Local recorder that helps you find out why your Linux desktop froze"
 license = "MIT"
 
 [features]

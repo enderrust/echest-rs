@@ -1,110 +1,129 @@
 # Echest
 
-# EXPERIMENT DO NOT EXPECT UPDATES
+**Your Linux desktop froze. Echest helps you find out what was happening when it did.**
 
-A local-first Linux incident recorder. It continuously records a bounded
-history of system metrics (CPU, memory, processes, disk, network,
-thermal, battery) and Hyprland events into a local SQLite database, so
-after a slowdown, crash, or desktop freeze you can reconstruct what
-happened *before, during, and after* it.
+[![CI](https://github.com/enderrust/echest-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/enderrust/echest-rs/actions/workflows/ci.yml)
 
-- Runs unprivileged as your normal user — no root; foreground or as a systemd user service
-- No network listener, no telemetry, nothing leaves the machine
-- Correlates by timestamp only; flags are observations, not proven causes
+Echest is a small background recorder for your own machine. It logs CPU,
+memory, disk, network, temperatures, processes and Hyprland events to a local
+SQLite file, so you can look back after a slowdown, freeze or crash.
 
-## Build & test
+![Echest's terminal UI: filtering a recorded session down to memory pressure, finding the process behind it, then opening the globe view](docs/tui.gif)
 
-The toolchain is pinned in `rust-toolchain.toml`.
+- **No root.** It runs as your normal user.
+- **Nothing leaves your machine.** No network listener, no telemetry.
+- **Limited disk use.** Old sessions are deleted once the database passes 512 MB.
+- **Survives being killed.** The next start recovers the interrupted session.
 
-```sh
-cargo build --release
-cargo test
-```
+> **Status:** experimental personal project. It works on my machine; updates
+> are not guaranteed.
 
-`cargo fmt --all -- --check` is not enforced in CI yet because the codebase
-does not pass it; format before adding it as a gate.
+## Install
 
-## Usage
+You need Linux, [rustup](https://rustup.rs) and a C compiler (SQLite is built
+in). There are no prebuilt downloads yet.
 
 ```sh
-# Record until Ctrl-C (default DB: ~/.local/share/echest/echest.db)
-./target/release/echest record
-
-# Inspect past sessions
-./target/release/echest status                       # sessions + integrity check
-./target/release/echest timeline --limit 100         # chronological metrics+events
-./target/release/echest timeline --since 10 --until 60 --metric cpu.user_ticks
-./target/release/echest report                       # flags, peaks, top processes, gaps
-./target/release/echest freeze                       # reconstruct stalls: sample gaps + PSI/swap/OOM attribution
-./target/release/echest watch                        # live summary, refreshes every 2s
-./target/release/echest tui                          # interactive explorer (feat/tui branch)
-./target/release/echest export                       # one session -> standalone .db file to share
-./target/release/echest prune --keep-sessions 5      # retention (required flag)
-# prune takes the recorder's exclusive lock: it refuses while `record` runs.
-# Stop the service first, or let `record --keep-sessions` prune automatically.
-
-# Run continuously in the background, bounded storage (sessions rotate
-# daily and the DB is size-capped by default; see --rotate-seconds/--max-db-mb):
-./target/release/echest record --keep-sessions 20
-```
-
-Or install a systemd user service (see `contrib/echest.service`) — this is
-what makes recording autostart at login:
-
-```sh
+git clone https://github.com/enderrust/echest-rs.git
+cd echest-rs
 ./scripts/install.sh
 ```
 
-That runs `cargo install --locked --path .`, installs the unit to
-`~/.config/systemd/user/`, and enables it (`daemon-reload` +
-`enable --now`). It then restarts the unit, because `enable --now` does not
-restart an already-running service. Safe to re-run after updating. Manual
-equivalent:
+The script builds Echest, puts it in `~/.cargo/bin`, and starts a systemd user
+service that records from every login. For running it by hand, updating or
+uninstalling, see [docs/install.md](docs/install.md).
+
+## What caused that freeze?
+
+With the recorder running, use your computer as usual. After a freeze, run:
 
 ```sh
-cargo install --locked --path .
-mkdir -p ~/.config/systemd/user ~/.local/share/echest
-cp contrib/echest.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now echest
-systemctl --user restart echest   # enable --now does not restart a running unit
+echest freeze
 ```
 
-Requires systemd's user manager. The service starts at login; for it to
-also start at boot and survive logout, enable linger once:
-`loginctl enable-linger "$USER"`.
-If you installed the binary somewhere other than `~/.cargo/bin`, edit
-`ExecStart` in the installed unit to match `command -v echest`.
+This is real output from a stall I caused on purpose, by pushing a sandbox over
+its memory limit (first of two stalls shown):
 
-From a release tarball (`scripts/package.sh` output, which ships the
-binary, LICENSE, README, and `contrib/echest.service`): verify with
-`sha256sum -c echest-*.tar.gz.sha256` (or `shasum -a 256 -c` on BSD/macOS),
-then `install -Dm755 echest ~/.cargo/bin/echest`, copy the unit as above,
-and `systemctl --user enable --now echest` (plus
-`systemctl --user restart echest` if it is already running). Note a bare
-`echest` with no subcommand also starts recording.
+```text
+## stall 1 at 2026-12-24 18:01:39Z (+26.0s), lasted 8.2s
+  psi memory full: 6.5s stalled
+  psi io full: 0.0s stalled
+  psi cpu some: 0.0s stalled
+  cpu busy: 5%
+  swap in: +4
+  major faults: +4
+  likely: memory full pressure, swap thrash
+```
 
-Run `echest --help` for all commands and flags.
+The CPU was idle and the disk was quiet, but for 6.5 of those 8.2 seconds work
+was stuck waiting for memory. That is the cause. "Swap thrash" is only a hint
+here: any swapping at all triggers it, and this was four pages.
 
-## Branches
+Then run `echest tui` and look around that time to see which processes were
+active. The GIF above shows the same recording.
 
-- `main` — the recorder CLI (`record`, `status`, `timeline`, `report`,
-  `prune`, `watch`)
-- `feat/tui` — adds an interactive terminal explorer (`echest tui`):
-  mouse + keyboard browsing, filters, themes, and an animated globe
-  view of the session. Not yet merged into `main`.
+## Commands
 
-## Design notes
+| Command | What it does |
+|---|---|
+| `echest record` | Record until Ctrl-C. The service runs this for you. |
+| `echest freeze` | Find stalls and their likely causes |
+| `echest tui` | Browse a session: filter, sort, bookmark, spin the globe |
+| `echest report` | Summary: peaks, top processes, events |
+| `echest timeline` | Print raw samples and events, with filters |
+| `echest watch` | Live summary, refreshed every 2 seconds |
+| `echest status` | List sessions; `--integrity` checks the database |
+| `echest export` | Copy one session into its own `.db` file |
+| `echest prune --keep-sessions N` | Delete all but the newest N sessions |
 
-- Collectors read `/proc` and `/sys` directly (no subprocess polling);
-  Hyprland events come from its event socket in a reader thread.
-- One SQLite database (WAL), schema versioned; only changed process
-  counters are stored, so idle systems stay quiet and small.
-- Failed writes back off and are counted, never silently swallowed;
-  killing the recorder mid-session leaves a recoverable database.
-- Privacy: no command lines, environment variables, or window titles
-  are collected by default. Database files are `0600`.
+Queries use the latest session unless you pass `--session ID`. Times are in UTC.
+Run `echest --help` for every flag, and press `?` in the TUI for its keys.
+
+## Privacy
+
+Everything is stored in `~/.local/share/echest/echest.db`, readable only by you
+(`0600`).
+
+**Recorded:** system metrics, process names and IDs, Hyprland events including
+app names and workspaces, and system journal messages at warning level or above.
+
+**Not collected:** window titles, environment variables, or process command
+lines.
+
+**Journal messages are saved word for word.** They can include your hostname,
+file paths, or anything else a program logged, so check an exported session
+before you share it.
+
+## Limitations
+
+- `freeze` looks for moments when Echest itself could not run. If your desktop
+  stutters but the recorder keeps up, it reports no stalls; use `tui` or
+  `report` instead.
+- Suspend and resume also look like a stall.
+- It matches things by time. That points to likely causes, not proof.
+- It cannot explain kernel panics.
+- Desktop events are Hyprland only. The other metrics work on any Linux desktop.
+- The size limit is checked at startup and once a day, and never deletes the
+  current session, so the database can go over 512 MB in between.
+
+## How it works
+
+Echest reads `/proc` and `/sys` directly, follows Hyprland's event socket, and
+runs one `journalctl --follow` process for warnings. Samples are written about
+once a second to SQLite in WAL mode. Process counters are stored only when they
+change, which keeps idle periods small. If a write fails, Echest retries with a
+growing delay and counts what it lost.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+The Rust version is pinned in `rust-toolchain.toml`. The only dependencies are
+`rusqlite` and `libc`; the TUI is written from scratch.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)
