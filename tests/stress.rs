@@ -213,7 +213,10 @@ fn storage_failures_surface() {
 
 /// Disk-full mid-recording (file-size rlimit): writes fail as errors but
 /// must back off instead of spamming every tick, count the dropped rows,
-/// and still shut down cleanly.
+/// and still shut down in order. Whether the final session close fits in the
+/// space left depends on how rows batched up, so both outcomes are checked:
+/// exit 0 with the drops persisted, or a reported error with the session
+/// left for the next recorder to reconcile.
 #[test]
 fn disk_full_backs_off() {
     let (db, _dir) = tmpdb("diskfull");
@@ -230,17 +233,28 @@ fn disk_full_backs_off() {
     let out = output_with_timeout(Command::new("bash").args(["-c", &script]), 40);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(out.status.success(), "recorder must exit 0 after backing off: {stderr}");
     assert!(!stderr.contains("panic"), "{stderr}");
     let errors = stderr.matches("storage error").count();
     assert!(errors >= 1, "expected throttled storage errors, got {errors}: {stderr}");
     assert!(stderr.contains("backing off"), "storage errors must back off: {stderr}");
-    // The dropped rows must be honestly recorded in the session, not just stdout.
+    let storage_dropped = json_int(&stdout, "storage_dropped=");
+    assert!(stdout.contains("stopped session="), "shutdown summary missing: {stdout} {stderr}");
+    assert!(storage_dropped > 0, "summary must count dropped rows: {stdout}");
+    let closed = out.status.success();
+    if !closed {
+        assert_eq!(out.status.code(), Some(1), "a failed close must be a plain error exit: {stderr}");
+        assert!(stderr.lines().any(|l| l.starts_with("error: ")), "a failed close must be reported: {stderr}");
+        // With space available again, the next recorder closes the session.
+        let (ok, recovered, err) = run_timeout(&["record", "--db", &db, "--seconds", "0"], 20);
+        assert!(ok, "{err}");
+        assert!(recovered.contains("recovered 1 interrupted session"), "{recovered}");
+    }
     let (ok, status, serr) = run(&["status", "--db", &db, "--json", "--integrity"]);
     assert!(ok, "{status} {serr}");
     assert!(status.contains("\"integrity_check\":\"ok\""), "{status}");
+    if !closed { return; } // the drop count could not be persisted
+    // The dropped rows must be honestly recorded in the session, not just stdout.
     let dropped = json_int_sum(&status, "\"dropped_events\":");
-    let storage_dropped = json_int(&stdout, "storage_dropped=");
     assert!(dropped > 0, "dropped_events must be visible in status: {status}");
     assert!(dropped >= storage_dropped, "status dropped={dropped} < stdout storage_dropped={storage_dropped}");
 }
