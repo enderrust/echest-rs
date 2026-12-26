@@ -15,7 +15,7 @@ SQLite file, so you can look back after a slowdown, freeze or crash.
 - **Limited disk use.** Old sessions are deleted once the database passes 512 MB.
 - **Survives being killed.** The next start recovers the interrupted session.
 
-> **Status:** experimental personal project. It works on my machine; updates
+> **Status:** experimental personal project. It works on my machine, updates
 > are not guaranteed.
 
 ## Install
