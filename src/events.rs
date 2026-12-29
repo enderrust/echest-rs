@@ -31,7 +31,7 @@ pub fn parse_hypr_line(line: &str) -> Option<(String, String)> {
 /// Candidate event sockets, most-likely-live first: the env-signature path
 /// (preferred session), then any other instance dirs newest-first. Trying
 /// every candidate matters: after a compositor restart the old socket file
-/// can linger on disk while only the new instance accepts connections —
+/// can linger on disk while only the new instance accepts connections - 
 /// returning just the stale path would retry it forever.
 fn hypr_candidates() -> Vec<PathBuf> {
     let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") else { return Vec::new() };

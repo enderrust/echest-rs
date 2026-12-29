@@ -34,7 +34,7 @@ pub fn cpu_busy_in(conn: &Connection, session: i64, from: i64, to: i64) -> Optio
     }
     (total > 0.0).then(|| ((total - idle) / total * 100.0).clamp(0.0, 100.0))
 }
-/// (dev=…, metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
+/// (dev=..., metric) -> (peak bytes/s, elapsed_ns of interval end). Counter
 /// resets/decreases yield no interval. labels look like "dev=nvme0n1".
 pub type DiskKey = (String, String); // (dev, metric)
 pub type DiskPeaks = std::collections::BTreeMap<DiskKey, (f64, i64)>; // peak (bytes/s, elapsed_ns)

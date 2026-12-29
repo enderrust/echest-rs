@@ -1,5 +1,5 @@
 //! Interactive terminal explorer (hand-rolled, std + libc only).
-//! Shortcut: no ratatui/crossterm — ANSI escapes + termios raw mode via the
+//! Shortcut: no ratatui/crossterm - ANSI escapes + termios raw mode via the
 //! already-vendored libc. Upgrade only if this stops being enough.
 //!
 //! One thread: read keys, update `App`, let `build_lines` turn it into one
